@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import gc
+import logging
+import os
+import shutil
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+from scipy.signal import butter, sosfiltfilt
+
+from app.config import Settings
+
+logger = logging.getLogger(__name__)
+
+ProgressCb = Callable[[float], None]
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    filename: str
+    n_fft: int
+    dim_f: int
+    dim_t: int
+    hop: int
+    compensate: float
+    stem_target: str  # "vocals"：模型输出人声；"instrumental"：模型输出伴奏
+
+
+# 模型注册表。ONNX 文件默认放置路径：<DATA_DIR>/models/<filename>，例如
+# /data/models/UVR_MDXNET_KARA_2.onnx 与 /data/models/UVR-MDX-NET-Inst_HQ_3.onnx。
+# 若文件不存在且设置了环境变量 MODEL_URL，首次分离时会自动下载到该路径。
+MODEL_SPECS: dict[str, ModelSpec] = {
+    "mdx_kara2": ModelSpec(
+        filename="UVR_MDXNET_KARA_2.onnx",
+        n_fft=7680,
+        dim_f=2048,
+        dim_t=256,
+        hop=1024,
+        compensate=1.035,
+        stem_target="vocals",
+    ),
+    "inst_hq3": ModelSpec(
+        filename="UVR-MDX-NET-Inst_HQ_3.onnx",
+        n_fft=6144,
+        dim_f=3072,
+        dim_t=256,
+        hop=1024,
+        compensate=1.035,
+        stem_target="instrumental",
+    ),
+}
+
+
+class ModelUnavailableError(RuntimeError):
+    """ONNX 模型文件或 onnxruntime 不可用，可回退到 Mid-Side。"""
+
+
+def as_stereo_f32(audio: np.ndarray) -> np.ndarray:
+    """统一转为 (2, N) float32 立体声布局。"""
+    array = np.asarray(audio, dtype=np.float32)
+    if array.ndim == 1:
+        return np.stack([array, array], axis=0)
+    if array.ndim == 2 and array.shape[0] == 2:
+        return array
+    if array.ndim == 2 and array.shape[1] == 2:
+        return array.T
+    raise ValueError(f"expected stereo audio shaped (2, N), got {array.shape}")
+
+
+def _hann(n_fft: int) -> np.ndarray:
+    return 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / n_fft)
+
+
+def separate_mid_side(
+    stereo_f32: np.ndarray,
+    sr: int = 44100,
+    progress_cb: ProgressCb | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """纯 numpy/scipy 离线 Mid-Side 分离，返回 (vocals, accompaniment)。
+
+    - 150Hz 以下中心低频保留在伴奏轨；
+    - 150Hz 以上的中心声道作为人声；
+    - accompaniment = mix - vocals，因此 vocals + accompaniment == mix。
+    """
+    stereo = as_stereo_f32(stereo_f32)
+    samples = stereo.shape[1]
+    if samples == 0:
+        empty = np.zeros((2, 0), dtype=np.float32)
+        if progress_cb is not None:
+            progress_cb(1.0)
+        return empty.copy(), empty.copy()
+
+    mid = 0.5 * (stereo[0].astype(np.float64) + stereo[1].astype(np.float64))
+    cutoff = min(150.0, sr * 0.45)
+    if samples > 64:
+        sos = butter(4, cutoff / (sr / 2.0), btype="lowpass", output="sos")
+        low_mid = sosfiltfilt(sos, mid)
+    else:
+        low_mid = mid.copy()
+
+    vocals_mono = (mid - low_mid).astype(np.float32)
+    vocals = np.stack([vocals_mono, vocals_mono], axis=0)
+    accompaniment = (stereo - vocals).astype(np.float32)
+    if progress_cb is not None:
+        progress_cb(1.0)
+    return vocals, accompaniment
+
+
+class MdxSeparator:
+    """ONNX UVR-MDX-Net 人声/伴奏分离器（懒加载 + 空闲看门狗自动卸载）。"""
+
+    def __init__(
+        self,
+        settings: Settings,
+        model_name: str | None = None,
+        model_path: Path | None = None,
+    ) -> None:
+        name = model_name or settings.ai_model
+        if name not in MODEL_SPECS:
+            raise ValueError(f"unknown AI model: {name!r}")
+        self.settings = settings
+        self.model_name = name
+        self.spec = MODEL_SPECS[name]
+        self.model_path = Path(model_path) if model_path else settings.data_dir / "models" / self.spec.filename
+        self._session: object | None = None
+        self._input_name: str | None = None
+        self._last_used = 0.0
+        self._active = 0
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._watchdog: threading.Thread | None = None
+
+    # ------------------------------------------------------------------ 模型加载/卸载
+    def _ensure_model_file(self) -> Path:
+        if self.model_path.is_file():
+            return self.model_path
+        url = os.getenv("MODEL_URL", "").strip()
+        if not url:
+            raise ModelUnavailableError(
+                f"model file missing: {self.model_path}; place {self.spec.filename} there "
+                f"or set MODEL_URL to download it automatically"
+            )
+        self._download_model(url)
+        return self.model_path
+
+    def _download_model(self, url: str) -> None:
+        with self._lock:
+            if self.model_path.is_file():
+                return
+            self.model_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.model_path.with_name(self.model_path.name + ".part")
+            logger.info("downloading %s model from MODEL_URL to %s", self.model_name, self.model_path)
+            try:
+                with urllib.request.urlopen(url, timeout=60) as response, open(tmp_path, "wb") as handle:
+                    shutil.copyfileobj(response, handle)
+                os.replace(tmp_path, self.model_path)
+            except Exception as exc:
+                tmp_path.unlink(missing_ok=True)
+                raise ModelUnavailableError(f"failed to download model from MODEL_URL: {exc}") from exc
+
+    def _validate_input_shape(self, shape: list[object]) -> None:
+        if len(shape) != 4:
+            raise RuntimeError(f"unexpected model input shape {shape}, expected [1, 4, dim_f, dim_t]")
+        batch, channels, dim_f, dim_t = shape
+        if isinstance(batch, int) and batch != 1:
+            raise RuntimeError(f"unexpected model batch dimension {batch}, expected 1")
+        if channels != 4:
+            raise RuntimeError(f"unexpected model channel dimension {channels}, expected 4")
+        if dim_f != self.spec.dim_f or dim_t != self.spec.dim_t:
+            raise RuntimeError(
+                f"model input shape {shape} does not match {self.model_name} "
+                f"spec dim_f={self.spec.dim_f}, dim_t={self.spec.dim_t}"
+            )
+
+    def _ensure_session(self) -> tuple[object, str]:
+        if self._session is not None and self._input_name is not None:
+            self._last_used = time.monotonic()
+            return self._session, self._input_name
+        path = self._ensure_model_file()
+        try:
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise ModelUnavailableError("onnxruntime is not installed") from exc
+        with self._lock:
+            if self._session is not None and self._input_name is not None:
+                self._last_used = time.monotonic()
+                return self._session, self._input_name
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = self.settings.max_cpu_threads
+            options.inter_op_num_threads = 1
+            session = ort.InferenceSession(
+                str(path),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+            input_meta = session.get_inputs()[0]
+            self._validate_input_shape(list(input_meta.shape))
+            self._session = session
+            self._input_name = input_meta.name
+            self._last_used = time.monotonic()
+            self._start_watchdog()
+            logger.info("loaded %s model (threads=%d)", self.model_name, self.settings.max_cpu_threads)
+            return session, input_meta.name
+
+    def _start_watchdog(self) -> None:
+        if self._watchdog is not None and self._watchdog.is_alive():
+            return
+        self._stop_event.clear()
+        self._watchdog = threading.Thread(
+            target=self._watchdog_loop,
+            name=f"mdx-watchdog-{self.model_name}",
+            daemon=True,
+        )
+        self._watchdog.start()
+
+    def _watchdog_loop(self) -> None:
+        idle = self.settings.idle_unload_sec
+        interval = max(0.2, min(5.0, idle / 2.0)) if idle > 0 else 0.2
+        while not self._stop_event.wait(interval):
+            self.release_if_idle()
+
+    def release_if_idle(self) -> bool:
+        """超过 idle_unload_sec 未使用则释放 session 并 gc；返回是否释放。"""
+        idle = self.settings.idle_unload_sec
+        with self._lock:
+            if self._session is None or self._active > 0:
+                return False
+            if idle > 0 and (time.monotonic() - self._last_used) < idle:
+                return False
+            self._session = None
+            self._input_name = None
+        gc.collect()
+        logger.info("released idle %s model session", self.model_name)
+        return True
+
+    def close(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._session = None
+            self._input_name = None
+        watchdog = self._watchdog
+        if watchdog is not None and watchdog.is_alive():
+            watchdog.join(timeout=1.0)
+        self._watchdog = None
+        gc.collect()
+
+    # ------------------------------------------------------------------ 推理
+    def _infer_chunk(
+        self,
+        session: object,
+        input_name: str,
+        stereo: np.ndarray,
+        f0: int,
+        fc: int,
+        window: np.ndarray,
+    ) -> np.ndarray:
+        spec = self.spec
+        n_fft = spec.n_fft
+        hop = spec.hop
+        pad = n_fft // 2
+        total_samples = stereo.shape[1]
+
+        # 提取本块覆盖的原始采样（越界补零）
+        span_len = (fc - 1) * hop + n_fft
+        buf = np.zeros((2, span_len), dtype=np.float64)
+        orig_start = f0 * hop - pad
+        src_lo = max(0, orig_start)
+        src_hi = min(total_samples, orig_start + span_len)
+        if src_hi > src_lo:
+            buf[:, src_lo - orig_start:src_hi - orig_start] = stereo[:, src_lo:src_hi]
+
+        views = np.lib.stride_tricks.sliding_window_view(buf, n_fft, axis=1)[:, ::hop]
+        frames = np.asarray(views[:, :fc, :]) * window
+        chunk_spec = np.fft.rfft(frames, axis=-1)  # (2, fc, F)
+        freq_bins = chunk_spec.shape[-1]
+        fcopy = min(freq_bins, spec.dim_f)
+
+        model_spec = np.zeros((2, spec.dim_f, spec.dim_t), dtype=np.complex64)
+        model_spec[:, :fcopy, :fc] = chunk_spec[:, :fc, :fcopy].transpose(0, 2, 1)
+
+        tensor = np.zeros((1, 4, spec.dim_f, spec.dim_t), dtype=np.float32)
+        tensor[0, 0] = model_spec[0].real
+        tensor[0, 1] = model_spec[0].imag
+        tensor[0, 2] = model_spec[1].real
+        tensor[0, 3] = model_spec[1].imag
+
+        raw = session.run(None, {input_name: tensor})[0]
+        output = np.asarray(raw, dtype=np.float32).reshape(4, spec.dim_f, spec.dim_t)
+
+        predicted = np.zeros((2, fcopy, fc), dtype=np.complex64)
+        predicted[0] = (output[0, :fcopy, :fc] + 1j * output[1, :fcopy, :fc]) * spec.compensate
+        predicted[1] = (output[2, :fcopy, :fc] + 1j * output[3, :fcopy, :fc]) * spec.compensate
+
+        full_spec = np.zeros((2, freq_bins, fc), dtype=np.complex64)
+        full_spec[:, :fcopy, :] = predicted
+        time_frames = np.fft.irfft(full_spec.transpose(0, 2, 1), n=n_fft, axis=-1) * window
+
+        local = np.zeros((2, span_len), dtype=np.float64)
+        norm = np.zeros(span_len, dtype=np.float64)
+        window_sq = window * window
+        for t in range(fc):
+            start = t * hop
+            local[:, start:start + n_fft] += time_frames[:, t, :]
+            norm[start:start + n_fft] += window_sq
+        local /= np.maximum(norm, 1e-8)
+        return local
+
+    def _run_inference(
+        self,
+        session: object,
+        input_name: str,
+        stereo: np.ndarray,
+        progress_cb: ProgressCb | None,
+    ) -> np.ndarray:
+        spec = self.spec
+        n_fft = spec.n_fft
+        hop = spec.hop
+        pad = n_fft // 2
+        dim_t = spec.dim_t
+        total_samples = stereo.shape[1]
+        total_frames = 1 + total_samples // hop
+        window = _hann(n_fft)
+
+        overlap_frames = dim_t // 2 if dim_t > 1 else 0
+        step = max(1, dim_t - overlap_frames)
+        ramp_len = max(1, (overlap_frames - 1) * hop + n_fft) if overlap_frames > 0 else 0
+
+        acc = np.zeros((2, total_samples), dtype=np.float64)
+        weights = np.zeros(total_samples, dtype=np.float64)
+
+        f0 = 0
+        first = True
+        while True:
+            fc = min(dim_t, total_frames - f0)
+            last = f0 + fc >= total_frames
+            local = self._infer_chunk(session, input_name, stereo, f0, fc, window)
+            local_len = local.shape[1]
+            orig_lo = f0 * hop - pad
+            valid_lo = max(0, -orig_lo)
+            valid_hi = min(local_len, total_samples - orig_lo)
+            if valid_hi > valid_lo:
+                blend = np.ones(local_len, dtype=np.float64)
+                if not first and ramp_len > 0:
+                    r = min(ramp_len, local_len)
+                    blend[:r] = (np.arange(r, dtype=np.float64) + 1.0) / float(r)
+                if not last and ramp_len > 0:
+                    r = min(ramp_len, local_len)
+                    blend[local_len - r:] = 1.0 - (np.arange(r, dtype=np.float64) + 1.0) / float(r)
+                segment_weight = blend[valid_lo:valid_hi]
+                acc[:, orig_lo + valid_lo:orig_lo + valid_hi] += local[:, valid_lo:valid_hi] * segment_weight
+                weights[orig_lo + valid_lo:orig_lo + valid_hi] += segment_weight
+            if progress_cb is not None:
+                fraction = 1.0 if last else min(1.0, (f0 + fc) / float(total_frames))
+                progress_cb(fraction)
+            first = False
+            if last:
+                break
+            f0 += step
+
+        predicted = np.zeros((2, total_samples), dtype=np.float32)
+        mask = weights > 1e-8
+        predicted[:, mask] = (acc[:, mask] / weights[mask]).astype(np.float32)
+        return predicted
+
+    def separate(
+        self,
+        stereo_f32: np.ndarray,
+        progress_cb: ProgressCb | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """ONNX 分块 STFT + OLA 推理，返回 (vocals, accompaniment)。"""
+        stereo = as_stereo_f32(stereo_f32)
+        if stereo.shape[1] == 0:
+            empty = np.zeros((2, 0), dtype=np.float32)
+            if progress_cb is not None:
+                progress_cb(1.0)
+            return empty.copy(), empty.copy()
+
+        session, input_name = self._ensure_session()
+        with self._lock:
+            self._active += 1
+            self._last_used = time.monotonic()
+        try:
+            target = self._run_inference(session, input_name, stereo, progress_cb)
+        finally:
+            with self._lock:
+                self._active -= 1
+                self._last_used = time.monotonic()
+            if self.settings.idle_unload_sec <= 0:
+                self.release_if_idle()
+
+        if self.spec.stem_target == "vocals":
+            vocals = target
+            accompaniment = (stereo - vocals).astype(np.float32, copy=False)
+        else:
+            accompaniment = target
+            vocals = (stereo - accompaniment).astype(np.float32, copy=False)
+        return vocals, accompaniment

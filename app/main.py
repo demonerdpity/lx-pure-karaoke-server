@@ -1,13 +1,33 @@
 from __future__ import annotations
 
 import hmac
+from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.db import Database, now_ms
+from app.stems import (
+    JSON_MEDIA_TYPE,
+    M4A_MEDIA_TYPE,
+    StemManager,
+    validate_stem_key,
+)
 
 APP_VERSION = "0.1.0"
 
@@ -35,6 +55,18 @@ class LatencyProfileIn(BaseModel):
     transport: str = Field(default="", max_length=64)
     latency_ms: int = Field(ge=0, le=60_000)
     calibrated_by: str = Field(default="", max_length=128)
+
+
+class StemCheckIn(BaseModel):
+    stem_key: str = Field(min_length=1, max_length=128)
+
+
+def _stem_manager(request: Request) -> StemManager:
+    return request.app.state.ai_engine
+
+
+def _bad_stem_key(exc: ValueError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 def require_auth(
@@ -120,16 +152,97 @@ def put_latency_profile(
     return {"ok": True, "profile": profile}
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+@router.post("/stems/check")
+def check_stem(payload: StemCheckIn, request: Request) -> dict:
+    manager = _stem_manager(request)
+    try:
+        return manager.check_cache(payload.stem_key)
+    except ValueError as exc:
+        raise _bad_stem_key(exc) from exc
+
+
+@router.post("/stems/prepare")
+async def prepare_stem(
+    request: Request,
+    file: UploadFile = File(...),
+    stem_key: str = Form(...),
+    song_key: str = Form(default=""),
+    duration_sec: int = Form(default=0, ge=0),
+) -> JSONResponse:
+    settings: Settings = request.app.state.settings
+    manager = _stem_manager(request)
+    try:
+        validate_stem_key(stem_key)
+    except ValueError as exc:
+        raise _bad_stem_key(exc) from exc
+
+    limit = settings.max_upload_bytes
+    chunks: list[bytes] = []
+    remaining = limit + 1
+    while remaining > 0:
+        chunk = await file.read(min(1024 * 1024, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    audio_bytes = b"".join(chunks)
+    if len(audio_bytes) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"upload exceeds {settings.max_upload_mb} MB limit",
+        )
+
+    code, payload = manager.submit_job(
+        stem_key=stem_key,
+        song_key=song_key[:256],
+        duration_sec=duration_sec,
+        audio_bytes=audio_bytes,
+        filename=file.filename or "",
+    )
+    return JSONResponse(status_code=code, content=payload)
+
+
+@router.get("/stems/jobs/{job_id}")
+def get_stem_job(job_id: str, request: Request) -> dict:
+    job = _stem_manager(request).get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job not found")
+    return job
+
+
+@router.get("/stems/{stem_key}/{asset}")
+def get_stem_asset(stem_key: str, asset: str, request: Request) -> FileResponse:
+    manager = _stem_manager(request)
+    try:
+        path = manager.resolve_asset(stem_key, asset)
+    except ValueError as exc:
+        raise _bad_stem_key(exc) from exc
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="stem asset not found")
+    media_type = JSON_MEDIA_TYPE if asset.endswith(".json") else M4A_MEDIA_TYPE
+    return FileResponse(path, media_type=media_type)
+
+
+def create_app(
+    settings: Settings | None = None,
+    stem_manager: StemManager | None = None,
+) -> FastAPI:
     resolved = settings or Settings.from_env()
     database = Database(resolved.data_dir / "karaoke.db")
 
-    app = FastAPI(title="LX Pure Karaoke Server", version=APP_VERSION)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        try:
+            yield
+        finally:
+            manager: StemManager | None = getattr(app.state, "ai_engine", None)
+            if manager is not None:
+                manager.shutdown()
+
+    app = FastAPI(title="LX Pure Karaoke Server", version=APP_VERSION, lifespan=lifespan)
     app.state.settings = resolved
     app.state.db = database
-    # 下一阶段：AI 人声分离 / 音高提取引擎挂载在 app.state.ai_engine，
-    # 复用 settings 的模型与资源限制配置，以及 stem_cache 表。
-    app.state.ai_engine = None
+    app.state.ai_engine = stem_manager or StemManager(resolved, database)
 
     @app.get("/healthz")
     def healthz() -> dict:

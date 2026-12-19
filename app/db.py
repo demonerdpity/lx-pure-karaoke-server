@@ -34,8 +34,19 @@ PROFILE_COLUMNS = (
     "updated_at",
 )
 
+STEM_CACHE_COLUMNS = (
+    "stem_key",
+    "song_key",
+    "duration_sec",
+    "model",
+    "size_bytes",
+    "created_at",
+    "last_accessed_at",
+)
+
 _RECORD_SELECT = f"SELECT {', '.join(RECORD_COLUMNS)} FROM karaoke_records"
 _PROFILE_SELECT = f"SELECT {', '.join(PROFILE_COLUMNS)} FROM latency_profiles"
+_STEM_CACHE_SELECT = f"SELECT {', '.join(STEM_CACHE_COLUMNS)} FROM stem_cache"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS karaoke_records (
@@ -84,6 +95,14 @@ CREATE TABLE IF NOT EXISTS stem_cache (
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _next_stem_access_ts(conn: sqlite3.Connection) -> int:
+    """严格递增的访问时间戳，保证同一毫秒内的 LRU 顺序依然确定。"""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(last_accessed_at), 0) FROM stem_cache"
+    ).fetchone()
+    return max(now_ms(), int(row[0]) + 1)
 
 
 class Database:
@@ -244,3 +263,76 @@ class Database:
                 (profile_key,),
             ).fetchone()
             return dict(row)
+
+    def get_stem_cache(self, stem_key: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                f"{_STEM_CACHE_SELECT} WHERE stem_key = ?",
+                (stem_key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_stem_cache(
+        self,
+        stem_key: str,
+        song_key: str = "",
+        duration_sec: int = 0,
+        model: str = "",
+        size_bytes: int = 0,
+    ) -> dict:
+        with self._connect() as conn:
+            accessed_at = _next_stem_access_ts(conn)
+            conn.execute(
+                """
+                INSERT INTO stem_cache (
+                    stem_key, song_key, duration_sec, model, size_bytes,
+                    created_at, last_accessed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(stem_key) DO UPDATE SET
+                    song_key = excluded.song_key,
+                    duration_sec = excluded.duration_sec,
+                    model = excluded.model,
+                    size_bytes = excluded.size_bytes,
+                    last_accessed_at = excluded.last_accessed_at
+                """,
+                (
+                    stem_key,
+                    song_key,
+                    int(duration_sec),
+                    model,
+                    int(size_bytes),
+                    accessed_at,
+                    accessed_at,
+                ),
+            )
+            row = conn.execute(
+                f"{_STEM_CACHE_SELECT} WHERE stem_key = ?",
+                (stem_key,),
+            ).fetchone()
+            return dict(row)
+
+    def touch_stem_cache(self, stem_key: str) -> bool:
+        with self._connect() as conn:
+            accessed_at = _next_stem_access_ts(conn)
+            cursor = conn.execute(
+                "UPDATE stem_cache SET last_accessed_at = ? WHERE stem_key = ?",
+                (accessed_at, stem_key),
+            )
+            return cursor.rowcount > 0
+
+    def list_oldest_stems(self, limit: int = 1) -> list[dict]:
+        bounded = max(1, int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"{_STEM_CACHE_SELECT} ORDER BY last_accessed_at ASC, stem_key ASC LIMIT ?",
+                (bounded,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_stem_cache(self, stem_key: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM stem_cache WHERE stem_key = ?",
+                (stem_key,),
+            )
+            return cursor.rowcount > 0
