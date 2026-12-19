@@ -68,6 +68,54 @@ def test_pitch_json_document_is_compact_and_versioned():
     text = dumps_pitch(bars, sample_rate=SR, hop_ms=20)
     assert ", " not in text and ": " not in text
     assert json.loads(text) == build_pitch_document(bars, sample_rate=SR, hop_ms=20)
-    assert json.loads(text)["version"] == 1
+    assert json.loads(text)["version"] == 2
     assert json.loads(text)["sample_rate"] == SR
     assert json.loads(text)["hop_ms"] == 20
+
+
+def make_vibrato_tone(freq_hz: float, seconds: float, depth_semitones: float = 0.4, rate_hz: float = 5.5, amplitude: float = 0.5) -> np.ndarray:
+    t = np.arange(int(SR * seconds)) / SR
+    phase = 2.0 * np.pi * freq_hz * np.cumsum(2.0 ** (depth_semitones * np.sin(2.0 * np.pi * rate_hz * t) / 12.0)) / SR
+    return (amplitude * np.sin(phase)).astype(np.float32)
+
+
+def test_vibrato_a4_produces_single_smooth_bar():
+    bars = extract_pitch_bars(make_vibrato_tone(440.0, 2.0), sample_rate=SR, hop_ms=20)
+    assert len(bars) == 1
+    assert bars[0]["midi"] == 69.0
+    assert bars[0]["end_ms"] - bars[0]["start_ms"] >= 1700
+
+
+def test_short_noise_burst_is_filtered_out():
+    tone = make_tone(440.0, 1.0)
+    rng = np.random.default_rng(0)
+    start = int(SR * 0.4)
+    length = int(SR * 0.06)
+    tone[start:start + length] = (0.5 * rng.uniform(-1.0, 1.0, length)).astype(np.float32)
+    bars = extract_pitch_bars(tone, sample_rate=SR, hop_ms=20)
+    assert len(bars) == 1
+    assert abs(bars[0]["midi"] - 69.0) <= 0.01
+    assert bars[0]["end_ms"] - bars[0]["start_ms"] >= 800
+
+
+def test_short_silent_gap_between_same_notes_is_bridged():
+    signal = np.concatenate([
+        make_tone(440.0, 0.3),
+        make_silence(0.06),
+        make_tone(440.0, 0.3),
+    ])
+    bars = extract_pitch_bars(signal, sample_rate=SR, hop_ms=20)
+    assert len(bars) == 1
+    assert abs(bars[0]["midi"] - 69.0) <= 0.01
+    assert bars[0]["end_ms"] - bars[0]["start_ms"] >= 550
+
+
+def test_quiet_breath_segment_is_gated_out():
+    signal = np.concatenate([
+        make_tone(440.0, 1.0, amplitude=0.5),
+        make_tone(660.0, 0.5, amplitude=0.05),
+    ])
+    bars = extract_pitch_bars(signal, sample_rate=SR, hop_ms=20)
+    assert len(bars) == 1
+    assert abs(bars[0]["midi"] - 69.0) <= 0.01
+    assert bars[0]["end_ms"] <= 1100

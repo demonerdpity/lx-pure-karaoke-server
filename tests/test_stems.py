@@ -155,7 +155,7 @@ def test_stem_pipeline_assets_cache_and_auth(tmp_path):
         assert float(np.max(np.abs(vocals))) < 0.45
 
         pitch = raw_pitch.json()
-        assert pitch["version"] == 1
+        assert pitch["version"] == 2
         assert pitch["sample_rate"] == 44100
         assert pitch["hop_ms"] == 20
         assert len(pitch["bars"]) >= 1
