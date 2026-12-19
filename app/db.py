@@ -47,6 +47,13 @@ STEM_CACHE_COLUMNS = (
 _RECORD_SELECT = f"SELECT {', '.join(RECORD_COLUMNS)} FROM karaoke_records"
 _PROFILE_SELECT = f"SELECT {', '.join(PROFILE_COLUMNS)} FROM latency_profiles"
 _STEM_CACHE_SELECT = f"SELECT {', '.join(STEM_CACHE_COLUMNS)} FROM stem_cache"
+_PLAYLIST_SELECT = (
+    "SELECT p.song_key, p.stem_key, p.title, p.artist, p.album, p.cover_url, "
+    "p.duration_ms, p.track_json, p.added_at, p.updated_at, p.deleted, "
+    "CASE WHEN s.stem_key IS NULL THEN 0 ELSE 1 END AS stem_ready "
+    "FROM karaoke_playlist p "
+    "LEFT JOIN stem_cache s ON s.stem_key = p.stem_key"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS karaoke_records (
@@ -90,11 +97,33 @@ CREATE TABLE IF NOT EXISTS stem_cache (
     created_at INTEGER NOT NULL DEFAULT 0,
     last_accessed_at INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS karaoke_playlist (
+    song_key TEXT PRIMARY KEY,
+    stem_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT NOT NULL DEFAULT '',
+    cover_url TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    track_json TEXT NOT NULL DEFAULT '{}',
+    added_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_karaoke_playlist_updated
+    ON karaoke_playlist(updated_at);
 """
 
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _playlist_row(row: sqlite3.Row) -> dict:
+    item = dict(row)
+    item["stem_ready"] = bool(item["stem_ready"])
+    return item
 
 
 def _next_stem_access_ts(conn: sqlite3.Connection) -> int:
@@ -336,3 +365,84 @@ class Database:
                 (stem_key,),
             )
             return cursor.rowcount > 0
+
+    def upsert_playlist_item(self, item: dict) -> dict:
+        now = now_ms()
+        params = {
+            "song_key": item["song_key"],
+            "stem_key": item["stem_key"],
+            "title": item["title"],
+            "artist": item["artist"],
+            "album": item.get("album", ""),
+            "cover_url": item.get("cover_url", ""),
+            "duration_ms": int(item.get("duration_ms", 0)),
+            "track_json": item.get("track_json", "{}"),
+            "added_at": int(item["added_at"]) if item.get("added_at") is not None else now,
+            "updated_at": (
+                int(item["updated_at"]) if item.get("updated_at") is not None else now
+            ),
+        }
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO karaoke_playlist (
+                    song_key, stem_key, title, artist, album, cover_url,
+                    duration_ms, track_json, added_at, updated_at, deleted
+                ) VALUES (
+                    :song_key, :stem_key, :title, :artist, :album, :cover_url,
+                    :duration_ms, :track_json, :added_at, :updated_at, 0
+                )
+                ON CONFLICT(song_key) DO UPDATE SET
+                    stem_key = excluded.stem_key,
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    album = excluded.album,
+                    cover_url = excluded.cover_url,
+                    duration_ms = excluded.duration_ms,
+                    track_json = excluded.track_json,
+                    added_at = excluded.added_at,
+                    updated_at = excluded.updated_at,
+                    deleted = 0
+                WHERE excluded.updated_at >= karaoke_playlist.updated_at
+                """,
+                params,
+            )
+            row = conn.execute(
+                f"{_PLAYLIST_SELECT} WHERE p.song_key = ?",
+                (params["song_key"],),
+            ).fetchone()
+            return _playlist_row(row)
+
+    def list_playlist(self, since: int = 0) -> list[dict]:
+        with self._connect() as conn:
+            if since > 0:
+                rows = conn.execute(
+                    f"{_PLAYLIST_SELECT} WHERE p.updated_at > ? "
+                    "ORDER BY p.updated_at ASC, p.song_key ASC",
+                    (since,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"{_PLAYLIST_SELECT} WHERE p.deleted = 0 "
+                    "ORDER BY p.added_at DESC, p.song_key ASC"
+                ).fetchall()
+        return [_playlist_row(row) for row in rows]
+
+    def soft_delete_playlist_item(self, song_key: str) -> dict | None:
+        deleted_at = now_ms()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE karaoke_playlist
+                SET deleted = 1, updated_at = MAX(?, updated_at + 1)
+                WHERE song_key = ?
+                """,
+                (deleted_at, song_key),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = conn.execute(
+                f"{_PLAYLIST_SELECT} WHERE p.song_key = ?",
+                (song_key,),
+            ).fetchone()
+            return _playlist_row(row)

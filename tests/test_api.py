@@ -206,6 +206,123 @@ def test_delete_missing_record_creates_tombstone(client):
     assert [r["record_id"] for r in response.json()["records"]] == ["never-synced"]
 
 
+def test_playlist_sync_stem_ready_and_tombstone(client):
+    assert client.get("/api/v1/playlist").status_code == 401
+
+    response = client.get("/api/v1/playlist", headers=AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["items"] == []
+    assert isinstance(body["server_time"], int)
+
+    item_a = {
+        "song_key": "song-a",
+        "stem_key": "stem-a",
+        "title": "晴天",
+        "artist": "周杰伦",
+        "album": "叶惠美",
+        "cover_url": "https://img/a.jpg",
+        "duration_ms": 269000,
+        "track_json": '{"bars": []}',
+        "added_at": 1000,
+        "updated_at": 1000,
+    }
+    item_b = {
+        "song_key": "song-b",
+        "stem_key": "stem-b",
+        "title": "稻香",
+        "artist": "周杰伦",
+        "added_at": 2000,
+        "updated_at": 2000,
+    }
+    response = client.post("/api/v1/playlist", json=item_a, headers=AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["item"]["song_key"] == "song-a"
+    assert body["item"]["track_json"] == '{"bars": []}'
+    assert body["item"]["deleted"] == 0
+    assert body["item"]["stem_ready"] is False
+
+    response = client.post("/api/v1/playlist", json=item_b, headers=AUTH)
+    assert response.status_code == 200
+    assert response.json()["item"]["stem_ready"] is False
+
+    # stem_cache entry makes stem_ready True only for the matching song.
+    client.app.state.db.upsert_stem_cache(
+        "stem-a",
+        song_key="song-a",
+        duration_sec=269,
+        model="mdx_kara2",
+        size_bytes=1024,
+    )
+
+    response = client.get("/api/v1/playlist", headers=AUTH)
+    items = response.json()["items"]
+    assert [i["song_key"] for i in items] == ["song-b", "song-a"]
+    by_key = {i["song_key"]: i for i in items}
+    assert by_key["song-a"]["stem_ready"] is True
+    assert by_key["song-b"]["stem_ready"] is False
+
+    # Update existing item (equal/newer updated_at) replaces fields.
+    response = client.post(
+        "/api/v1/playlist",
+        json={**item_a, "title": "晴天 (Live)", "updated_at": 1500},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    assert response.json()["item"]["title"] == "晴天 (Live)"
+
+    # Stale write with older updated_at must not overwrite.
+    response = client.post(
+        "/api/v1/playlist",
+        json={**item_a, "title": "旧版本", "updated_at": 1200},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    assert response.json()["item"]["title"] == "晴天 (Live)"
+
+    # Unknown song_key delete returns 404.
+    assert client.delete("/api/v1/playlist/missing", headers=AUTH).status_code == 404
+
+    # Soft delete existing item.
+    response = client.delete("/api/v1/playlist/song-a", headers=AUTH)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "song_key": "song-a"}
+
+    response = client.get("/api/v1/playlist", headers=AUTH)
+    assert [i["song_key"] for i in response.json()["items"]] == ["song-b"]
+
+    # Incremental sync returns tombstones.
+    response = client.get("/api/v1/playlist", params={"since": 1500}, headers=AUTH)
+    synced = response.json()["items"]
+    assert [i["song_key"] for i in synced] == ["song-b", "song-a"]
+    tombstone = synced[1]
+    assert tombstone["deleted"] == 1
+    assert tombstone["updated_at"] > 1500
+
+    # Stale upsert must not revive the tombstone.
+    response = client.post(
+        "/api/v1/playlist",
+        json={**item_a, "title": "复活尝试", "updated_at": 1500},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    assert response.json()["item"]["deleted"] == 1
+
+    # Newer upsert restores the item.
+    response = client.post(
+        "/api/v1/playlist",
+        json={**item_a, "title": "晴天 (Restored)", "updated_at": tombstone["updated_at"] + 1},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    restored = response.json()["item"]
+    assert restored["deleted"] == 0
+    assert restored["title"] == "晴天 (Restored)"
+    assert restored["stem_ready"] is True
+
+
 def test_latency_profiles_read_write(client):
     response = client.get("/api/v1/latency-profiles", headers=AUTH)
     assert response.status_code == 200

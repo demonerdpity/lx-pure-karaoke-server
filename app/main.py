@@ -72,6 +72,19 @@ class StagingCommitIn(BaseModel):
     model: str = Field(default="client_upload", max_length=64)
 
 
+class PlaylistItemIn(BaseModel):
+    song_key: str = Field(min_length=1, max_length=256)
+    stem_key: str = Field(min_length=1, max_length=128)
+    title: str = Field(max_length=512)
+    artist: str = Field(max_length=512)
+    album: str = Field(default="", max_length=512)
+    cover_url: str = Field(default="", max_length=1024)
+    duration_ms: int = Field(default=0, ge=0)
+    track_json: str = Field(default="{}")
+    added_at: int | None = Field(default=None, ge=0)
+    updated_at: int | None = Field(default=None, ge=0)
+
+
 def _stem_manager(request: Request) -> StemManager:
     return request.app.state.ai_engine
 
@@ -147,6 +160,29 @@ def post_record(payload: RecordIn, request: Request) -> dict:
 def delete_record(record_id: str, request: Request) -> dict:
     record = request.app.state.db.soft_delete_record(record_id)
     return {"ok": True, "record": record}
+
+
+@router.get("/playlist")
+def get_playlist(request: Request, since: int = Query(default=0, ge=0)) -> dict:
+    items = request.app.state.db.list_playlist(since=since)
+    return {"items": items, "server_time": now_ms()}
+
+
+@router.post("/playlist")
+def post_playlist_item(payload: PlaylistItemIn, request: Request) -> dict:
+    item = request.app.state.db.upsert_playlist_item(payload.model_dump())
+    return {"ok": True, "item": item}
+
+
+@router.delete("/playlist/{song_key}")
+def delete_playlist_item(song_key: str, request: Request) -> dict:
+    item = request.app.state.db.soft_delete_playlist_item(song_key)
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="playlist item not found",
+        )
+    return {"ok": True, "song_key": song_key}
 
 
 @router.get("/latency-profiles")
