@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import numpy as np
 
-PITCH_VERSION = 2
+PITCH_VERSION = 3
 MIN_FREQ_HZ = 80.0
 MAX_FREQ_HZ = 1000.0
 YIN_THRESHOLD = 0.12
@@ -13,10 +15,195 @@ ADAPTIVE_RMS_RATIO = 0.22
 OCTAVE_WINDOW = 4
 OCTAVE_MIN_NEIGHBORS = 3
 MEDIAN_WINDOW = 7
+CREPE_MEDIAN_WINDOW = 5
 NOTE_BAND = 0.65
 NOTE_SWITCH_FRAMES = 3
 MAX_BRIDGE_GAP_MS = 100
-MIN_BAR_MS = 140
+MIN_BAR_MS = 120
+
+CREPE_MODEL_PATH = Path(__file__).resolve().parent / "models" / "crepe_tiny.onnx"
+CREPE_SAMPLE_RATE = 16000
+CREPE_FRAME_SIZE = 1024
+CREPE_BINS = 360
+CREPE_BATCH_SIZE = 256
+CREPE_MIN_RMS = 0.012
+CREPE_VOICING_THRESHOLD = 0.52
+CREPE_ADAPTIVE_RMS_RATIO = 0.10
+CREPE_MIN_FREQ_HZ = 65.0
+CREPE_MAX_FREQ_HZ = 1100.0
+CREPE_CENTS_OFFSET = 1997.3794084376191
+CREPE_BIN_CENTS = 20.0 * np.arange(CREPE_BINS, dtype=np.float64) + CREPE_CENTS_OFFSET
+CREPE_BIN_HZ = 10.0 * (2.0 ** (CREPE_BIN_CENTS / 1200.0))
+CREPE_BIN_MASK = (CREPE_BIN_HZ >= CREPE_MIN_FREQ_HZ) & (CREPE_BIN_HZ <= CREPE_MAX_FREQ_HZ)
+CREPE_VITERBI_JUMP_BINS = 12
+CREPE_VITERBI_JUMP_PENALTY = 4.0
+
+_CREPE_SESSIONS: dict[Path, object | None] = {}
+
+
+def _get_crepe_session(model_path: Path | None = None):
+    """延迟加载并缓存 CREPE ONNX 会话；onnxruntime 或模型缺失时返回 None。"""
+    path = Path(model_path) if model_path is not None else CREPE_MODEL_PATH
+    path = path.resolve()
+    if path in _CREPE_SESSIONS:
+        return _CREPE_SESSIONS[path]
+    session = None
+    if path.is_file():
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            ort = None
+        if ort is not None:
+            try:
+                options = ort.SessionOptions()
+                options.intra_op_num_threads = min(2, os.cpu_count() or 1)
+                options.inter_op_num_threads = 1
+                options.enable_cpu_mem_arena = False
+                options.enable_mem_pattern = False
+                session = ort.InferenceSession(
+                    str(path),
+                    sess_options=options,
+                    providers=["CPUExecutionProvider"],
+                )
+            except Exception:
+                session = None
+    _CREPE_SESSIONS[path] = session
+    return session
+
+
+def _downsample_to_16k(mono_f32: np.ndarray, sr: int) -> np.ndarray:
+    """纯 NumPy 抗混叠降采样到 16kHz：Hann 窗 sinc 低通 + 线性插值。"""
+    signal = np.asarray(mono_f32, dtype=np.float32).reshape(-1)
+    if sr == CREPE_SAMPLE_RATE:
+        return signal.astype(np.float32, copy=False)
+    if signal.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    cutoff = 0.45 * CREPE_SAMPLE_RATE / float(sr)
+    taps = np.arange(31, dtype=np.float64) - 15.0
+    kernel = 2.0 * cutoff * np.sinc(2.0 * cutoff * taps) * np.hanning(31)
+    kernel /= np.sum(kernel)
+    filtered = np.convolve(signal.astype(np.float64), kernel, mode="same")
+    out_len = int(round(len(signal) * CREPE_SAMPLE_RATE / float(sr)))
+    if out_len <= 0:
+        return np.zeros(0, dtype=np.float32)
+    positions = np.arange(out_len, dtype=np.float64) * (float(sr) / CREPE_SAMPLE_RATE)
+    positions = np.minimum(positions, len(signal) - 1)
+    source = np.arange(len(signal), dtype=np.float64)
+    return np.interp(positions, source, filtered).astype(np.float32)
+
+
+def _decode_contiguous_run(salience: np.ndarray) -> np.ndarray:
+    """对连续浊音帧做 Viterbi 平滑，返回每帧解码后的频点索引。"""
+    log_emission = np.log(np.clip(salience, 0.0, None).astype(np.float64) + 1e-6)
+    frames, bins = log_emission.shape
+    radius = CREPE_VITERBI_JUMP_BINS
+    back = np.zeros((frames, bins), dtype=np.int32)
+    score = log_emission[0].copy()
+    padded = np.empty(bins + 2 * radius, dtype=np.float64)
+    bin_index = np.arange(bins)
+    for t in range(1, frames):
+        padded[:radius] = -np.inf
+        padded[radius:radius + bins] = score
+        padded[radius + bins:] = -np.inf
+        windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * radius + 1)
+        local_offsets = np.argmax(windows, axis=1)
+        local_idx = np.clip(bin_index + local_offsets - radius, 0, bins - 1)
+        local_score = score[local_idx]
+        global_idx = int(np.argmax(score))
+        jump_score = score[global_idx] - CREPE_VITERBI_JUMP_PENALTY
+        prev = np.where(jump_score > local_score, global_idx, local_idx)
+        back[t] = prev
+        score = np.maximum(jump_score, local_score) + log_emission[t]
+    path = np.empty(frames, dtype=np.int32)
+    path[-1] = int(np.argmax(score))
+    for t in range(frames - 1, 0, -1):
+        path[t - 1] = back[t, path[t]]
+    return path
+
+
+def _bin_to_midi(salience_row: np.ndarray, center_bin: int) -> float:
+    """解码频点 ±4 邻域显著性加权质心 -> 连续 MIDI。"""
+    lo = max(0, center_bin - 4)
+    hi = min(salience_row.size, center_bin + 5)
+    weights = np.clip(salience_row[lo:hi].astype(np.float64), 0.0, None)
+    total = float(np.sum(weights))
+    if total <= 1e-12:
+        weighted_bin = float(center_bin)
+    else:
+        bins = np.arange(lo, hi, dtype=np.float64)
+        weighted_bin = float(np.sum(bins * weights) / total)
+    cents = CREPE_CENTS_OFFSET + 20.0 * weighted_bin
+    hz = 10.0 * (2.0 ** (cents / 1200.0))
+    return 69.0 + 12.0 * float(np.log2(hz / 440.0))
+
+
+def _extract_frames_crepe(
+    mono_f32: np.ndarray,
+    sr: int,
+    hop_ms: int,
+    model_path: Path | None = None,
+) -> tuple[list[float | None], list[float]] | None:
+    """CREPE tiny 逐帧基频估计；会话不可用时返回 None 交由 YIN 兜底。"""
+    session = _get_crepe_session(model_path)
+    if session is None:
+        return None
+    audio = _downsample_to_16k(mono_f32, sr)
+    hop_samples = max(1, int(round(CREPE_SAMPLE_RATE * hop_ms / 1000.0)))
+    frame_count = max(1, (audio.size + hop_samples - 1) // hop_samples)
+    padded = np.pad(audio, CREPE_FRAME_SIZE // 2)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, CREPE_FRAME_SIZE)[
+        np.arange(frame_count) * hop_samples
+    ]
+
+    rms = np.empty(frame_count, dtype=np.float64)
+    for start in range(0, frame_count, CREPE_BATCH_SIZE):
+        chunk = frames[start:start + CREPE_BATCH_SIZE].astype(np.float64)
+        rms[start:start + chunk.shape[0]] = np.sqrt(np.mean(chunk ** 2, axis=1))
+
+    midis: list[float | None] = [None] * frame_count
+    candidates = np.flatnonzero(rms >= CREPE_MIN_RMS)
+    if candidates.size == 0:
+        return midis, rms.tolist()
+
+    salience = np.empty((candidates.size, CREPE_BINS), dtype=np.float32)
+    for start in range(0, candidates.size, CREPE_BATCH_SIZE):
+        batch_idx = candidates[start:start + CREPE_BATCH_SIZE]
+        batch = frames[batch_idx].astype(np.float32)
+        batch = batch - batch.mean(axis=1, keepdims=True)
+        batch = batch / np.maximum(batch.std(axis=1, keepdims=True), 1e-8)
+        result = session.run(["salience"], {"frames": batch.astype(np.float32)})
+        salience[start:start + batch.shape[0]] = result[0]
+    salience[:, ~CREPE_BIN_MASK] = 0.0
+
+    peak_mask = salience.max(axis=1) >= CREPE_VOICING_THRESHOLD
+    if not np.any(peak_mask):
+        return midis, rms.tolist()
+    median_candidate_rms = float(np.median(rms[candidates[peak_mask]]))
+    rms_floor = max(CREPE_MIN_RMS, median_candidate_rms * CREPE_ADAPTIVE_RMS_RATIO)
+    voiced = peak_mask & (rms[candidates] >= rms_floor)
+
+    def decode_run(lo: int, hi: int) -> None:
+        run_salience = salience[lo:hi]
+        path = _decode_contiguous_run(run_salience)
+        for offset, center_bin in enumerate(path):
+            frame = int(candidates[lo + offset])
+            midis[frame] = _bin_to_midi(run_salience[offset], int(center_bin))
+
+    run_start = -1
+    for i in range(candidates.size):
+        if not voiced[i]:
+            if run_start >= 0:
+                decode_run(run_start, i)
+                run_start = -1
+            continue
+        if run_start >= 0 and candidates[i] != candidates[i - 1] + 1:
+            decode_run(run_start, i)
+            run_start = i
+        elif run_start < 0:
+            run_start = i
+    if run_start >= 0:
+        decode_run(run_start, candidates.size)
+    return midis, rms.tolist()
 
 
 def _frame_midi(
@@ -193,8 +380,9 @@ def extract_pitch_bars(
     mono_f32: np.ndarray,
     sample_rate: int = 44100,
     hop_ms: int = 20,
+    model_path: Path | None = None,
 ) -> list[dict]:
-    """YIN 基频提取 + MIR 音符切分，输出平滑稳定的半音音条。
+    """CREPE tiny（不可用时回退 YIN）基频提取 + MIR 音符切分，输出平滑半音音条。
 
     返回 `[{ "start_ms": int, "end_ms": int, "midi": float }, ...]`。
     """
@@ -209,26 +397,34 @@ def extract_pitch_bars(
     signal = signal.reshape(-1)
 
     hop_samples = max(1, int(round(sample_rate * hop_ms / 1000.0)))
-    tau_min = max(1, int(np.ceil(sample_rate / MAX_FREQ_HZ)))
-    tau_max = int(np.floor(sample_rate / MIN_FREQ_HZ))
-    frame_len = tau_max * 2
-    if tau_max <= tau_min or signal.size < frame_len:
-        return []
+    crepe_result = _extract_frames_crepe(signal, sample_rate, hop_ms, model_path)
+    if crepe_result is not None:
+        # CREPE 已完成显著性 + 自适应 RMS 双重门限，跳过 _gate_by_energy
+        frame_midis, _ = crepe_result
+        octave_fixed = _fix_octaves(frame_midis)
+        smoothed = _median_filter(octave_fixed, CREPE_MEDIAN_WINDOW)
+    else:
+        tau_min = max(1, int(np.ceil(sample_rate / MAX_FREQ_HZ)))
+        tau_max = int(np.floor(sample_rate / MIN_FREQ_HZ))
+        frame_len = tau_max * 2
+        if tau_max <= tau_min or signal.size < frame_len:
+            return []
 
-    frame_count = 1 + (signal.size - frame_len) // hop_samples
-    frame_midis: list[float | None] = []
-    frame_rms: list[float] = []
-    for index in range(frame_count):
-        start = index * hop_samples
-        frame = signal[start:start + frame_len]
-        midi, rms = _frame_midi(frame, sample_rate, tau_min, tau_max)
-        frame_midis.append(midi)
-        frame_rms.append(rms)
+        frame_count = 1 + (signal.size - frame_len) // hop_samples
+        frame_midis: list[float | None] = []
+        frame_rms: list[float] = []
+        for index in range(frame_count):
+            start = index * hop_samples
+            frame = signal[start:start + frame_len]
+            midi, rms = _frame_midi(frame, sample_rate, tau_min, tau_max)
+            frame_midis.append(midi)
+            frame_rms.append(rms)
 
-    gated = _gate_by_energy(frame_midis, frame_rms)
-    octave_fixed = _fix_octaves(gated)
-    smoothed = _median_filter(octave_fixed, MEDIAN_WINDOW)
+        gated = _gate_by_energy(frame_midis, frame_rms)
+        octave_fixed = _fix_octaves(gated)
+        smoothed = _median_filter(octave_fixed, MEDIAN_WINDOW)
     segments = _segment_notes(smoothed)
+
 
     bars: list[dict] = []
     for start_index, end_index, note in segments:

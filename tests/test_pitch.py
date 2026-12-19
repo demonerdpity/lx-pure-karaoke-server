@@ -7,9 +7,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import numpy as np
+import pytest
 
 from app.pitch import (
+    CREPE_MODEL_PATH,
     MIN_BAR_MS,
+    PITCH_VERSION,
     build_pitch_document,
     dumps_pitch,
     extract_pitch_bars,
@@ -68,7 +71,7 @@ def test_pitch_json_document_is_compact_and_versioned():
     text = dumps_pitch(bars, sample_rate=SR, hop_ms=20)
     assert ", " not in text and ": " not in text
     assert json.loads(text) == build_pitch_document(bars, sample_rate=SR, hop_ms=20)
-    assert json.loads(text)["version"] == 2
+    assert json.loads(text)["version"] == PITCH_VERSION == 3
     assert json.loads(text)["sample_rate"] == SR
     assert json.loads(text)["hop_ms"] == 20
 
@@ -111,11 +114,110 @@ def test_short_silent_gap_between_same_notes_is_bridged():
 
 
 def test_quiet_breath_segment_is_gated_out():
+    # 0.04 ≈ 主段 0.5 的 8%，位于 CREPE 自适应门限（中位 RMS 的 10%）之下
     signal = np.concatenate([
         make_tone(440.0, 1.0, amplitude=0.5),
-        make_tone(660.0, 0.5, amplitude=0.05),
+        make_tone(660.0, 0.5, amplitude=0.04),
     ])
     bars = extract_pitch_bars(signal, sample_rate=SR, hop_ms=20)
     assert len(bars) == 1
     assert abs(bars[0]["midi"] - 69.0) <= 0.01
     assert bars[0]["end_ms"] <= 1100
+
+
+def _crepe_available() -> bool:
+    if not CREPE_MODEL_PATH.is_file():
+        return False
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+requires_crepe = pytest.mark.skipif(
+    not _crepe_available(), reason="onnxruntime or crepe_tiny.onnx unavailable"
+)
+
+
+def test_pitch_version_is_3():
+    assert PITCH_VERSION == 3
+
+
+def make_harmonic_tone(fundamental_hz: float, seconds: float = 1.5) -> np.ndarray:
+    t = np.arange(int(SR * seconds)) / SR
+    signal = (
+        0.15 * np.sin(2.0 * np.pi * fundamental_hz * t)
+        + 1.0 * np.sin(2.0 * np.pi * 2.0 * fundamental_hz * t)
+        + 0.6 * np.sin(2.0 * np.pi * 3.0 * fundamental_hz * t)
+        + 0.3 * np.sin(2.0 * np.pi * 4.0 * fundamental_hz * t)
+    )
+    return (0.25 * signal).astype(np.float32)
+
+
+@requires_crepe
+@pytest.mark.parametrize(
+    ("freq_hz", "midi"),
+    [(82.41, 40.0), (110.0, 45.0), (196.0, 55.0), (261.63, 60.0)],
+)
+def test_crepe_tracks_weak_fundamental_harmonic_tones_without_octave_error(freq_hz, midi):
+    bars = extract_pitch_bars(make_harmonic_tone(freq_hz), sample_rate=SR, hop_ms=20)
+    assert bars
+    dominant = max(bars, key=lambda bar: bar["end_ms"] - bar["start_ms"])
+    assert abs(dominant["midi"] - midi) <= 0.5, (freq_hz, dominant)
+    assert all(abs(bar["midi"] - midi) <= 0.5 for bar in bars), bars
+
+
+@requires_crepe
+def test_crepe_returns_no_bars_for_silence_and_low_level_noise():
+    rng = np.random.default_rng(7)
+    noise = (0.004 * rng.standard_normal(int(SR * 1.0))).astype(np.float32)
+    assert extract_pitch_bars(make_silence(1.0), sample_rate=SR) == []
+    assert extract_pitch_bars(noise, sample_rate=SR) == []
+
+
+def test_yin_fallback_when_crepe_model_missing(tmp_path):
+    bars = extract_pitch_bars(
+        make_tone(440.0, 1.0),
+        sample_rate=SR,
+        hop_ms=20,
+        model_path=tmp_path / "missing.onnx",
+    )
+    assert bars
+    dominant = max(bars, key=lambda bar: bar["end_ms"] - bar["start_ms"])
+    assert abs(dominant["midi"] - 69.0) <= 0.25
+
+
+def test_legacy_pitch_json_v2_upgrades_to_v3(tmp_path, monkeypatch):
+    from app import stems as stems_module
+    from app.config import Settings
+    from app.db import Database
+
+    settings = Settings(api_token="test-token", data_dir=tmp_path / "data", ai_model="off")
+    db = Database(settings.data_dir / "karaoke.db")
+    manager = stems_module.StemManager(settings, db)
+    try:
+        stem_dir = settings.data_dir / "stems" / "legacy_v2"
+        stem_dir.mkdir(parents=True)
+        pitch_path = stem_dir / "pitch.json"
+        legacy = {
+            "version": 2,
+            "sample_rate": SR,
+            "hop_ms": 20,
+            "bars": [{"start_ms": 0, "end_ms": 300, "midi": 60.0}],
+        }
+        pitch_path.write_text(json.dumps(legacy), encoding="utf-8")
+        (stem_dir / "vocals.m4a").write_bytes(b"voc")
+        tone = make_tone(440.0, 1.0)
+        monkeypatch.setattr(
+            stems_module, "decode_mono_audio", lambda path, sample_rate=SR: tone
+        )
+
+        manager.upgrade_pitch_if_needed("legacy_v2", pitch_path)
+
+        upgraded = json.loads(pitch_path.read_text(encoding="utf-8"))
+        assert upgraded["version"] == 3
+        assert len(upgraded["bars"]) >= 1
+        assert abs(upgraded["bars"][0]["midi"] - 69.0) <= 0.5
+    finally:
+        manager.shutdown()

@@ -168,7 +168,7 @@ def test_stem_pipeline_assets_cache_and_auth(tmp_path):
         assert float(np.max(np.abs(vocals))) < 0.45
 
         pitch = raw_pitch.json()
-        assert pitch["version"] == 2
+        assert pitch["version"] == 3
         assert pitch["sample_rate"] == 44100
         assert pitch["hop_ms"] == 20
         assert len(pitch["bars"]) >= 1
@@ -324,7 +324,7 @@ def test_prepare_force_regenerates_cached_stem(tmp_path):
         samples = np.frombuffer(accompaniment.content, dtype="<f4").reshape(2, -1)
         assert samples.shape == stereo.shape
         pitch = client.get(updated["urls"]["pitch.json"], headers=AUTH).json()
-        assert pitch["version"] == 2
+        assert pitch["version"] == 3
         assert len(pitch["bars"]) >= 1
 
 
@@ -355,14 +355,14 @@ def test_get_legacy_pitch_json_upgrades_with_decoded_audio(tmp_path, monkeypatch
         response = client.get("/api/v1/stems/legacy_ok/pitch.json", headers=AUTH)
         assert response.status_code == 200
         body = response.json()
-        assert body["version"] == 2
+        assert body["version"] == 3
         assert body["sample_rate"] == 44100
         assert body["hop_ms"] == 20
         assert len(body["bars"]) >= 1
         assert abs(body["bars"][0]["midi"] - 69.0) <= 0.25
 
         stored = json.loads((stem_dir / "pitch.json").read_text(encoding="utf-8"))
-        assert stored["version"] == 2
+        assert stored["version"] == 3
         assert list(stem_dir.glob("*.tmp")) == []
 
 
@@ -548,6 +548,215 @@ def test_run_inference_multichunk_sine_has_no_seam_spikes(tmp_path):
     # 440Hz 0.5 幅度正弦相邻采样差约 0.031；接缝爆音会远超此上限
     assert float(np.max(np.abs(np.diff(output[:, region], axis=1)))) < 0.1
     separator.close()
+
+
+class _IdentitySession:
+    def run(self, _outputs, feeds):
+        return [feeds["input"]]
+
+
+def _oracle_total_frames(total_samples: int, n_fft: int, hop: int) -> int:
+    """独立枚举：统计所有从 k=0 开始、窗支撑与 [0, total_samples) 相交的帧。"""
+    if total_samples <= 0:
+        return 0
+    pad = n_fft // 2
+    count = 0
+    k = 0
+    while k * hop - pad < total_samples:
+        if k * hop + pad > 0:
+            count += 1
+        k += 1
+    return count
+
+
+def _bandlimited_identity_signal(total_samples: int, n_fft: int) -> np.ndarray:
+    """落在模型保留频带内、首尾平滑为零的确定性立体声测试信号。"""
+    if total_samples <= 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    n = np.arange(total_samples, dtype=np.float64)
+    left = 0.30 * np.cos(2.0 * np.pi * 30.0 * n / n_fft) + 0.20 * np.sin(
+        2.0 * np.pi * 100.0 * n / n_fft + 0.4
+    )
+    right = 0.25 * np.cos(2.0 * np.pi * 30.0 * n / n_fft + 0.5) + 0.15 * np.sin(
+        2.0 * np.pi * 100.0 * n / n_fft + 1.1
+    )
+    taper = min(1024, total_samples // 4)
+    if taper >= 2:
+        u = np.arange(taper, dtype=np.float64) / taper
+        smooth = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+        envelope = np.ones(total_samples, dtype=np.float64)
+        envelope[:taper] = smooth
+        envelope[-taper:] = smooth[::-1]
+        left *= envelope
+        right *= envelope
+    else:
+        left[:] = 0.0
+        right[:] = 0.0
+    return np.stack([left, right], axis=0).astype(np.float32)
+
+
+def test_total_frames_matches_independent_window_oracle(monkeypatch):
+    hop = 1024
+    for n_fft in (6144, 5120, 4096):
+        pad = n_fft // 2
+        lengths = {
+            0,
+            1,
+            2,
+            17,
+            hop - 1,
+            hop,
+            hop + 1,
+            pad - 1,
+            pad,
+            pad + 1,
+            2 * hop - 1,
+            2 * hop,
+            2 * hop + 1,
+        }
+        # 覆盖 N%hop == 0/1/hop-1、最后 fc 很短（K=481 -> fc=33）及 step 边界
+        for K in (4, 5, 33, 256, 257, 448, 449, 480, 481, 482, 673, 674):
+            for n_candidate in (K * hop - pad - 1, K * hop - pad, K * hop - pad + 1):
+                if n_candidate > 0:
+                    lengths.add(n_candidate)
+        for q in (1, 2, 3):
+            base = q * 224 * hop
+            for n_candidate in (base - 1, base, base + 1):
+                if n_candidate > 0:
+                    lengths.add(n_candidate)
+        for total_samples in sorted(lengths):
+            expected = _oracle_total_frames(total_samples, n_fft, hop)
+            actual = separator_module._total_frames(total_samples, n_fft, hop)
+            assert actual == expected, (n_fft, total_samples, actual, expected)
+
+        # 尾部样本应被所有非负帧完整覆盖，OLA norm 达到稳态
+        window = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft) / n_fft)
+        for total_samples in (hop - 1, hop, pad + 123, 44100, 44101, 489472):
+            total_frames = separator_module._total_frames(total_samples, n_fft, hop)
+            x = total_samples - 1
+            if x < pad:
+                continue
+            selected_norm = 0.0
+            for k in range(total_frames):
+                offset = x - (k * hop - pad)
+                if 0 <= offset < n_fft:
+                    selected_norm += window[offset] ** 2
+            # 所有会覆盖尾部样本的整数帧（含负下标，但尾部不应有负帧）必须包含在 [0, total_frames) 内
+            expected_norm = 0.0
+            for k in range(-n_fft, total_frames + n_fft):
+                offset = x - (k * hop - pad)
+                if 0 <= offset < n_fft:
+                    expected_norm += window[offset] ** 2
+                    if k >= 0:
+                        assert k < total_frames, (n_fft, total_samples, k, total_frames)
+                    else:
+                        raise AssertionError((n_fft, total_samples, "tail covered by negative frame", k))
+            assert abs(selected_norm - expected_norm) < 1e-9, (
+                n_fft,
+                total_samples,
+                selected_norm,
+                expected_norm,
+            )
+
+
+def test_run_inference_identity_fullband_short_audio_whole_signal(tmp_path):
+    for n_fft in (6144, 4096):
+        settings = make_settings(tmp_path, ai_model="inst_hq3", idle_unload_sec=0)
+        separator = MdxSeparator(settings)
+        separator.spec = ModelSpec(
+            filename="identity.onnx",
+            n_fft=n_fft,
+            dim_f=n_fft // 2 + 1,
+            dim_t=48,
+            hop=1024,
+            compensate=1.0,
+            stem_target="instrumental",
+        )
+        for total_samples in (0, 1, 2, 17, 1023, 1024, 1025, 2047, 2048, 2049):
+            n = np.arange(total_samples, dtype=np.float64)
+            left = (0.2 * np.sin(0.013 * n) + 0.05).astype(np.float32)
+            right = (0.15 * np.cos(0.021 * n) - 0.03).astype(np.float32)
+            stereo = np.stack([left, right], axis=0) if total_samples else np.zeros((2, 0), np.float32)
+            output = separator._run_inference(_IdentitySession(), "input", stereo, None)
+            assert output.shape == stereo.shape
+            assert np.all(np.isfinite(output))
+            if total_samples:
+                assert float(np.max(np.abs(output - stereo))) < 2e-5, (n_fft, total_samples)
+        separator.close()
+
+
+def test_run_inference_identity_bandlimited_real_specs_whole_signal(tmp_path):
+    hop = 1024
+    dim_t = 256
+    overlap = min(32, dim_t // 4)
+    step = dim_t - overlap
+    specs = [
+        ("inst_hq3", 6144, 3072, 2e-4),
+        ("mdx_kara2", 5120, 2048, 2e-4),
+        ("mdx_synthetic_4096", 4096, 2048, 2e-4),
+    ]
+    for name, n_fft, dim_f, tolerance in specs:
+        pad = n_fft // 2
+        settings = make_settings(tmp_path, ai_model="inst_hq3", idle_unload_sec=0)
+        separator = MdxSeparator(settings)
+        separator.spec = ModelSpec(
+            filename=f"{name}.onnx",
+            n_fft=n_fft,
+            dim_f=dim_f,
+            dim_t=dim_t,
+            hop=hop,
+            compensate=1.0,
+            stem_target="instrumental",
+        )
+        lengths = {
+            pad - 1,
+            pad,
+            pad + 1,
+            hop - 1,
+            hop,
+            hop + 1,
+            2 * hop - 1,
+            2 * hop,
+            2 * hop + 1,
+        }
+        # N%step 临近边界与 step 帧块边界
+        for K in (1, 2, 3, 448, 449, 480, 481, 482):
+            for n_candidate in (K * hop - pad - 1, K * hop - pad, K * hop - pad + 1):
+                if n_candidate > 0:
+                    lengths.add(n_candidate)
+        for q in (1, 2):
+            base = q * step * hop
+            for n_candidate in (base - 1, base, base + 1, base + hop - 1):
+                if n_candidate > 0:
+                    lengths.add(n_candidate)
+        # 控制总耗时：长样本只保留关键的 fc 很短 / step 临界点
+        step_base = 2 * step * hop
+        selected_lengths = sorted(
+            n
+            for n in lengths
+            if n <= 20000
+            or n
+            in (
+                480 * hop - pad + 1,
+                481 * hop - pad,
+                481 * hop - pad + 1,
+                482 * hop - pad,
+                step_base - 1,
+                step_base,
+                step_base + 1,
+            )
+        )
+        for total_samples in selected_lengths:
+            stereo = _bandlimited_identity_signal(total_samples, n_fft)
+            output = separator._run_inference(_IdentitySession(), "input", stereo, None)
+            assert output.shape == stereo.shape
+            assert np.all(np.isfinite(output))
+            error = np.abs(output - stereo)
+            max_error = float(np.max(error))
+            tail_error = float(np.max(error[:, max(0, total_samples - 4096):]))
+            assert max_error < tolerance, (name, total_samples, max_error)
+            assert tail_error < tolerance, (name, total_samples, tail_error)
+        separator.close()
 
 
 def test_read_system_resources_returns_expected_fields():

@@ -132,6 +132,20 @@ def _hann(n_fft: int) -> np.ndarray:
     return 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / n_fft)
 
 
+def _total_frames(total_samples: int, n_fft: int, hop: int) -> int:
+    """返回覆盖 [0, total_samples) 全部 OLA 重叠窗所需的最大帧下标 + 1。
+
+    帧 k 的窗支撑为 [k*hop - pad, k*hop + pad]，k 从 0 开始。要覆盖每个采样点，
+    最后一个与 [0, total_samples) 相交的帧满足 k*hop - pad < total_samples，
+    因此 k_max = ceil((total_samples + pad) / hop) - 1（尾部补齐未来帧），
+    帧数 = k_max + 1 = ceil((total_samples + pad) / hop)。
+    """
+    if total_samples <= 0:
+        return 0
+    pad = n_fft // 2
+    return (total_samples + pad + hop - 1) // hop
+
+
 def separate_mid_side(
     stereo_f32: np.ndarray,
     sr: int = 44100,
@@ -415,7 +429,9 @@ class MdxSeparator:
         pad = n_fft // 2
         dim_t = spec.dim_t
         total_samples = stereo.shape[1]
-        total_frames = 1 + total_samples // hop
+        if total_samples == 0:
+            return np.zeros((2, 0), dtype=np.float32)
+        total_frames = _total_frames(total_samples, n_fft, hop)
         window = _hann(n_fft)
 
         overlap_frames = min(32, dim_t // 4) if dim_t > 1 else 0
