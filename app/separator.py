@@ -70,7 +70,8 @@ def choose_runtime_budget(max_threads: int) -> tuple[int, bool, bool]:
         threads = 1
     else:
         threads = max(1, ceiling)
-    enable_mem_pattern = mem_available_mb >= 1200
+    # Inst_HQ_3 开启 mem_pattern 会多占约 550MB 激活内存，仅在大内存主机启用。
+    enable_mem_pattern = mem_available_mb >= 3500
     unload_immediately = mem_available_mb < 900
     return threads, enable_mem_pattern, unload_immediately
 
