@@ -68,7 +68,9 @@ def test_auth_rejects_missing_or_wrong_token(client):
 def test_health_with_valid_token(client):
     response = client.get("/api/v1/health", headers=AUTH)
     assert response.status_code == 200
-    assert response.json() == {
+    body = response.json()
+    assert body == {
+        **body,
         "ok": True,
         "version": "0.1.0",
         "model": "mdx_kara2",
@@ -76,6 +78,9 @@ def test_health_with_valid_token(client):
         "max_cache_bytes": 2 * 1024 * 1024 * 1024,
         "record_count": 0,
     }
+    assert isinstance(body["cpu_count"], int) and body["cpu_count"] >= 1
+    assert isinstance(body["load_1m"], (int, float))
+    assert isinstance(body["mem_available_mb"], int)
 
 
 def test_records_upsert_incremental_sync_and_stale_protection(client):

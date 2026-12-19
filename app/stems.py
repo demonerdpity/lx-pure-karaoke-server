@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 STEM_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,96}$")
 STEM_ASSETS = ("accompaniment.m4a", "vocals.m4a", "pitch.json")
+STAGING_ASSETS = ("accompaniment", "vocals", "pitch")
 SAMPLE_RATE = 44100
 HOP_MS = 20
 AAC_BITRATE = "160k"
@@ -37,6 +38,7 @@ JSON_MEDIA_TYPE = "application/json"
 
 DecodeFn = Callable[[bytes], np.ndarray]
 EncodeFn = Callable[[np.ndarray, Path], None]
+TranscodeFn = Callable[[Path, Path], None]
 SeparatorFn = Callable[
     [np.ndarray, Callable[[float], None] | None],
     tuple[np.ndarray, np.ndarray],
@@ -94,6 +96,31 @@ def encode_stem_aac(
         raise RuntimeError(f"ffmpeg encode failed: {stderr or proc.returncode}")
 
 
+def transcode_to_m4a(
+    src_path: Path,
+    out_path: Path,
+    bitrate: str = AAC_BITRATE,
+    sample_rate: int = SAMPLE_RATE,
+) -> None:
+    """FFmpeg 将任意音频转码为 160kbps 44.1kHz 立体声 AAC(M4A)。"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "ffmpeg", "-nostdin", "-y", "-v", "error",
+        "-i", str(src_path), "-vn",
+        "-c:a", "aac", "-b:a", bitrate, "-ar", str(sample_rate), "-ac", "2",
+        "-movflags", "+faststart", str(out_path),
+    ]
+    proc = subprocess.run(command, capture_output=True)
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"ffmpeg transcode failed: {stderr or proc.returncode}")
+
+
+def _looks_like_m4a(path: Path) -> bool:
+    with open(path, "rb") as handle:
+        return b"ftyp" in handle.read(64)
+
+
 def _dir_size(directory: Path) -> int:
     if not directory.exists():
         return 0
@@ -144,16 +171,20 @@ class StemManager:
         separator: SeparatorFn | None = None,
         decode_fn: DecodeFn | None = None,
         encode_fn: EncodeFn | None = None,
+        transcode_fn: TranscodeFn | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.stems_dir = settings.data_dir / "stems"
         self.tmp_dir = settings.data_dir / "tmp"
+        self.staging_dir = settings.data_dir / "staging"
         self.stems_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
         self._separator = separator
         self._decode_fn = decode_fn or decode_audio
         self._encode_fn = encode_fn or encode_stem_aac
+        self._transcode_fn = transcode_fn or transcode_to_m4a
         self._mdx: MdxSeparator | None = None
         if separator is None and settings.ai_model != "off":
             self._mdx = MdxSeparator(settings)
@@ -211,6 +242,72 @@ class StemManager:
             return None
         self._touch_or_register(stem_key)
         return path
+
+    # ------------------------------------------------------------------ 客户端成品分片上传
+    def staging_asset_path(self, stem_key: str, asset: str) -> Path:
+        """返回分片上传落盘路径；非法 key/asset 抛 ValueError。"""
+        validate_stem_key(stem_key)
+        if asset not in STAGING_ASSETS:
+            raise ValueError(f"asset must be one of: {', '.join(STAGING_ASSETS)}")
+        return self.staging_dir / stem_key / f"{asset}.upload"
+
+    def commit_staging(
+        self,
+        stem_key: str,
+        *,
+        song_key: str = "",
+        duration_sec: int = 0,
+        model: str = "",
+    ) -> dict:
+        """校验完整的 staging 三件套，转码/复制后原子发布为正式 stem 缓存。"""
+        validate_stem_key(stem_key)
+        staging_dir = self.staging_dir / stem_key
+        missing = [
+            asset
+            for asset in STAGING_ASSETS
+            if not (staging_dir / f"{asset}.upload").is_file()
+        ]
+        if missing:
+            raise ValueError(f"missing staged assets: {', '.join(missing)}")
+
+        work_dir: Path | None = self.stems_dir / f".commit-{stem_key}-{uuid.uuid4().hex}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            for asset in ("accompaniment", "vocals"):
+                src = staging_dir / f"{asset}.upload"
+                dst = work_dir / f"{asset}.m4a"
+                if _looks_like_m4a(src):
+                    shutil.copyfile(src, dst)
+                else:
+                    self._transcode_fn(src, dst)
+                if not dst.is_file():
+                    raise RuntimeError(f"failed to produce {asset}.m4a")
+            shutil.copyfile(staging_dir / "pitch.upload", work_dir / "pitch.json")
+
+            target_dir = self.stems_dir / stem_key
+            with self._lock:
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+                os.replace(work_dir, target_dir)
+            work_dir = None
+        finally:
+            if work_dir is not None:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        self.db.upsert_stem_cache(
+            stem_key=stem_key,
+            song_key=song_key,
+            duration_sec=duration_sec,
+            model=model,
+            size_bytes=_dir_size(target_dir),
+        )
+        self.prune_lru()
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        return {
+            "ready": True,
+            "stem_key": stem_key,
+            "urls": self.urls_for(stem_key),
+        }
 
     # ------------------------------------------------------------------ 任务提交与查询
     def submit_job(

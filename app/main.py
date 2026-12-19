@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import hmac
+import json
+import os
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import (
@@ -22,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.db import Database, now_ms
+from app.separator import read_system_resources
 from app.stems import (
     JSON_MEDIA_TYPE,
     M4A_MEDIA_TYPE,
@@ -61,6 +66,12 @@ class StemCheckIn(BaseModel):
     stem_key: str = Field(min_length=1, max_length=128)
 
 
+class StagingCommitIn(BaseModel):
+    song_key: str = Field(default="", max_length=256)
+    duration_sec: int = Field(default=0, ge=0)
+    model: str = Field(default="client_upload", max_length=64)
+
+
 def _stem_manager(request: Request) -> StemManager:
     return request.app.state.ai_engine
 
@@ -97,6 +108,7 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_auth)])
 def health(request: Request) -> dict:
     settings: Settings = request.app.state.settings
     stats = request.app.state.db.get_stats()
+    resources = read_system_resources()
     return {
         "ok": True,
         "version": APP_VERSION,
@@ -104,6 +116,9 @@ def health(request: Request) -> dict:
         "cache_used_bytes": stats["cache_used_bytes"],
         "max_cache_bytes": settings.max_cache_bytes,
         "record_count": stats["record_count"],
+        "cpu_count": resources["cpu_count"],
+        "load_1m": resources["load_1m"],
+        "mem_available_mb": resources["mem_available_mb"],
     }
 
 
@@ -208,6 +223,76 @@ def get_stem_job(job_id: str, request: Request) -> dict:
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job not found")
     return job
+
+
+def _validate_pitch_upload(path: Path) -> None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="pitch asset must be valid JSON",
+        ) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("bars"), list):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="pitch asset must contain a bars list",
+        )
+
+
+@router.put("/stems/staging/{stem_key}/{asset}")
+async def put_staging_asset(stem_key: str, asset: str, request: Request) -> dict:
+    manager = _stem_manager(request)
+    settings: Settings = request.app.state.settings
+    try:
+        target = manager.staging_asset_path(stem_key, asset)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part_path = target.with_name(f"{target.name}.{uuid.uuid4().hex}.part")
+    limit = settings.max_upload_bytes
+    total = 0
+    too_large = False
+    try:
+        with open(part_path, "wb") as handle:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > limit:
+                    too_large = True
+                    break
+                handle.write(chunk)
+        if too_large:
+            raise HTTPException(
+                status_code=413,
+                detail=f"upload exceeds {settings.max_upload_mb} MB limit",
+            )
+        if asset == "pitch":
+            _validate_pitch_upload(part_path)
+        os.replace(part_path, target)
+    finally:
+        part_path.unlink(missing_ok=True)
+    return {"ok": True, "stem_key": stem_key, "asset": asset, "bytes": total}
+
+
+@router.post("/stems/staging/{stem_key}/commit")
+def commit_staging(stem_key: str, payload: StagingCommitIn, request: Request) -> dict:
+    manager = _stem_manager(request)
+    try:
+        return manager.commit_staging(
+            stem_key,
+            song_key=payload.song_key,
+            duration_sec=payload.duration_sec,
+            model=payload.model,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
 
 
 @router.get("/stems/{stem_key}/{asset}")

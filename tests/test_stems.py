@@ -1,3 +1,4 @@
+import json
 import sys
 import threading
 import time
@@ -11,10 +12,17 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from app import separator as separator_module
 from app.config import Settings
 from app.db import Database
 from app.main import create_app
-from app.separator import MODEL_SPECS, MdxSeparator, separate_mid_side
+from app.separator import (
+    MODEL_SPECS,
+    MdxSeparator,
+    choose_runtime_budget,
+    read_system_resources,
+    separate_mid_side,
+)
 from app.stems import StemManager
 
 TOKEN = "test-secret-token"
@@ -55,7 +63,7 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
     return Settings(**values)
 
 
-def build_app(settings: Settings, *, separator=None):
+def build_app(settings: Settings, *, separator=None, transcode_fn=None):
     database = Database(settings.data_dir / "karaoke.db")
     manager = StemManager(
         settings,
@@ -63,6 +71,7 @@ def build_app(settings: Settings, *, separator=None):
         separator=separator,
         decode_fn=fake_decode,
         encode_fn=fake_encode,
+        transcode_fn=transcode_fn,
     )
     app = create_app(settings, stem_manager=manager)
     return manager, app
@@ -347,3 +356,172 @@ def test_model_specs_and_idle_release(tmp_path):
     assert separator.release_if_idle() is True
     assert separator._session is None
     separator.close()
+
+
+def test_read_system_resources_returns_expected_fields():
+    resources = read_system_resources()
+    assert set(resources) == {"cpu_count", "mem_available_mb", "load_1m"}
+    assert isinstance(resources["cpu_count"], int) and resources["cpu_count"] >= 1
+    assert isinstance(resources["mem_available_mb"], int) and resources["mem_available_mb"] >= 0
+    assert isinstance(resources["load_1m"], float)
+
+
+def test_choose_runtime_budget_adapts_to_load_and_memory(monkeypatch):
+    def fake_resources(cpu_count, load_1m, mem_available_mb):
+        monkeypatch.setattr(
+            separator_module,
+            "read_system_resources",
+            lambda: {
+                "cpu_count": cpu_count,
+                "load_1m": load_1m,
+                "mem_available_mb": mem_available_mb,
+            },
+        )
+
+    # 高负载（>= 核数 * 0.85）：降档 1 线程，内存充裕仍开启 mem_pattern
+    fake_resources(4, 3.5, 4096)
+    assert choose_runtime_budget(2) == (1, True, False)
+
+    # 低内存（< 900MB）：1 线程 + 关闭 mem_pattern + 推理完立即释放
+    fake_resources(4, 0.1, 800)
+    assert choose_runtime_budget(2) == (1, False, True)
+
+    # 内存偏紧但 >= 900MB：线程不降档，关闭 mem_pattern，不立即释放
+    fake_resources(4, 0.1, 1000)
+    assert choose_runtime_budget(2) == (2, False, False)
+
+    # 内存充裕：按上限线程运行并开启 mem_pattern
+    fake_resources(4, 0.2, 4096)
+    assert choose_runtime_budget(2) == (2, True, False)
+
+    # max_threads <= 0 自动取满核；超过核数时封顶
+    assert choose_runtime_budget(0) == (4, True, False)
+    assert choose_runtime_budget(-1) == (4, True, False)
+    assert choose_runtime_budget(99) == (4, True, False)
+
+
+def test_staging_upload_commit_and_download_flow(tmp_path):
+    transcoded: list[tuple[str, str]] = []
+
+    def fake_transcode(src: Path, dst: Path) -> None:
+        transcoded.append((src.name, dst.name))
+        dst.write_bytes(b"transcoded:" + src.read_bytes())
+
+    settings = make_settings(tmp_path)
+    manager, app = build_app(settings, transcode_fn=fake_transcode)
+
+    m4a_bytes = b"\x00\x00\x00\x18ftypM4A " + b"fake-aac-accompaniment"
+    raw_vocals = b"raw-non-m4a-vocals-bytes"
+    pitch = {
+        "version": 1,
+        "sample_rate": 44100,
+        "hop_ms": 20,
+        "bars": [{"start_ms": 0, "end_ms": 500, "midi": 69.0}],
+    }
+
+    with TestClient(app) as client:
+        # 鉴权
+        assert client.put(
+            "/api/v1/stems/staging/pc_stem_01/accompaniment", content=b"x"
+        ).status_code == 401
+        assert client.post(
+            "/api/v1/stems/staging/pc_stem_01/commit", json={}
+        ).status_code == 401
+
+        # 非法 stem_key / asset / 未就绪提交 / 非法 pitch
+        assert client.put(
+            "/api/v1/stems/staging/ab/accompaniment", content=b"x", headers=AUTH
+        ).status_code == 400
+        assert client.put(
+            "/api/v1/stems/staging/pc_stem_01/secret", content=b"x", headers=AUTH
+        ).status_code == 400
+        assert client.post(
+            "/api/v1/stems/staging/pc_stem_01/commit", json={}, headers=AUTH
+        ).status_code == 400
+        assert client.put(
+            "/api/v1/stems/staging/pc_stem_01/pitch",
+            content=b'{"no_bars": []}',
+            headers=AUTH,
+        ).status_code == 400
+        assert client.put(
+            "/api/v1/stems/staging/pc_stem_01/pitch",
+            content=b"not-json",
+            headers=AUTH,
+        ).status_code == 400
+
+        # 超过单资产大小上限 -> 413（不留下残缺文件）
+        oversize = b"\x00" * (settings.max_upload_bytes + 1)
+        assert client.put(
+            "/api/v1/stems/staging/pc_stem_01/vocals",
+            content=oversize,
+            headers=AUTH,
+        ).status_code == 413
+
+        acc = client.put(
+            "/api/v1/stems/staging/pc_stem_01/accompaniment",
+            content=m4a_bytes,
+            headers=AUTH,
+        )
+        assert acc.status_code == 200
+        assert acc.json() == {
+            "ok": True,
+            "stem_key": "pc_stem_01",
+            "asset": "accompaniment",
+            "bytes": len(m4a_bytes),
+        }
+
+        voc = client.put(
+            "/api/v1/stems/staging/pc_stem_01/vocals",
+            content=raw_vocals,
+            headers=AUTH,
+        )
+        assert voc.status_code == 200
+        assert voc.json()["bytes"] == len(raw_vocals)
+
+        pit = client.put(
+            "/api/v1/stems/staging/pc_stem_01/pitch",
+            content=json.dumps(pitch).encode("utf-8"),
+            headers=AUTH,
+        )
+        assert pit.status_code == 200
+        assert pit.json()["bytes"] > 0
+
+        commit = client.post(
+            "/api/v1/stems/staging/pc_stem_01/commit",
+            json={"song_key": "song-pc", "duration_sec": 240, "model": "pc_mdx_kara2"},
+            headers=AUTH,
+        )
+        assert commit.status_code == 200
+        body = commit.json()
+        assert body["ready"] is True
+        assert body["stem_key"] == "pc_stem_01"
+        assert set(body["urls"]) == {"accompaniment.m4a", "vocals.m4a", "pitch.json"}
+
+        check = client.post(
+            "/api/v1/stems/check", json={"stem_key": "pc_stem_01"}, headers=AUTH
+        )
+        assert check.status_code == 200
+        assert check.json() == {"ready": True, "urls": body["urls"]}
+
+        acc_dl = client.get(body["urls"]["accompaniment.m4a"], headers=AUTH)
+        voc_dl = client.get(body["urls"]["vocals.m4a"], headers=AUTH)
+        pit_dl = client.get(body["urls"]["pitch.json"], headers=AUTH)
+        assert acc_dl.status_code == voc_dl.status_code == pit_dl.status_code == 200
+        assert acc_dl.headers["content-type"].startswith("audio/mp4")
+        assert voc_dl.headers["content-type"].startswith("audio/mp4")
+        assert pit_dl.headers["content-type"].startswith("application/json")
+        # ftyp 文件直接复制，非 M4A 走转码
+        assert acc_dl.content == m4a_bytes
+        assert voc_dl.content == b"transcoded:" + raw_vocals
+        assert pit_dl.json() == pitch
+        assert transcoded == [("vocals.upload", "vocals.m4a")]
+
+        row = manager.db.get_stem_cache("pc_stem_01")
+        assert row is not None
+        assert row["model"] == "pc_mdx_kara2"
+        assert row["song_key"] == "song-pc"
+        assert row["duration_sec"] == 240
+
+        # staging 临时目录与 commit 临时目录均已清理
+        assert not (settings.data_dir / "staging" / "pc_stem_01").exists()
+        assert list((settings.data_dir / "stems").glob(".commit-*")) == []

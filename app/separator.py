@@ -33,6 +33,48 @@ def _trim_process_memory() -> None:
             pass
 
 
+def read_system_resources() -> dict[str, float | int]:
+    """读取 CPU 核数 / 可用内存(MB) / 1 分钟负载；非 Linux 环境回退到保守默认值。"""
+    cpu_count = max(1, os.cpu_count() or 1)
+    mem_available_mb: int = 2048
+    load_1m: float = 0.0
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/meminfo", encoding="ascii") as handle:
+                for line in handle:
+                    if line.startswith("MemAvailable:"):
+                        mem_available_mb = int(line.split()[1]) // 1024
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            load_1m = float(os.getloadavg()[0])
+        except OSError:
+            pass
+    return {
+        "cpu_count": cpu_count,
+        "mem_available_mb": mem_available_mb,
+        "load_1m": load_1m,
+    }
+
+
+def choose_runtime_budget(max_threads: int) -> tuple[int, bool, bool]:
+    """按当前负载与可用内存选择 (threads, enable_mem_pattern, unload_immediately)。"""
+    resources = read_system_resources()
+    cpu_count = max(1, int(resources["cpu_count"]))
+    mem_available_mb = float(resources["mem_available_mb"])
+    load_1m = float(resources["load_1m"])
+
+    ceiling = cpu_count if max_threads <= 0 else min(max_threads, cpu_count)
+    if load_1m >= cpu_count * 0.85 or mem_available_mb < 900:
+        threads = 1
+    else:
+        threads = max(1, ceiling)
+    enable_mem_pattern = mem_available_mb >= 1200
+    unload_immediately = mem_available_mb < 900
+    return threads, enable_mem_pattern, unload_immediately
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     filename: str
@@ -142,6 +184,9 @@ class MdxSeparator:
         self.model_path = Path(model_path) if model_path else settings.data_dir / "models" / self.spec.filename
         self._session: object | None = None
         self._input_name: str | None = None
+        self._runtime_threads: int | None = None
+        self._runtime_mem_pattern: bool = True
+        self._unload_immediately = False
         self._last_used = 0.0
         self._active = 0
         self._lock = threading.RLock()
@@ -191,9 +236,23 @@ class MdxSeparator:
             )
 
     def _ensure_session(self) -> tuple[object, str]:
-        if self._session is not None and self._input_name is not None:
-            self._last_used = time.monotonic()
-            return self._session, self._input_name
+        threads, enable_mem_pattern, unload_immediately = choose_runtime_budget(
+            self.settings.max_cpu_threads
+        )
+        with self._lock:
+            self._unload_immediately = unload_immediately
+            if self._session is not None and self._input_name is not None:
+                budget_changed = (
+                    threads != self._runtime_threads
+                    or enable_mem_pattern != self._runtime_mem_pattern
+                )
+                if not budget_changed or self._active > 0:
+                    self._last_used = time.monotonic()
+                    return self._session, self._input_name
+                # 无活动推理时按新预算重建 session
+                self._session = None
+                self._input_name = None
+                _trim_process_memory()
         path = self._ensure_model_file()
         try:
             import onnxruntime as ort
@@ -204,12 +263,12 @@ class MdxSeparator:
                 self._last_used = time.monotonic()
                 return self._session, self._input_name
             options = ort.SessionOptions()
-            options.intra_op_num_threads = self.settings.max_cpu_threads
+            options.intra_op_num_threads = threads
             options.inter_op_num_threads = 1
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             options.enable_cpu_mem_arena = False
-            options.enable_mem_pattern = True
+            options.enable_mem_pattern = enable_mem_pattern
             session = ort.InferenceSession(
                 str(path),
                 sess_options=options,
@@ -219,9 +278,16 @@ class MdxSeparator:
             self._validate_input_shape(list(input_meta.shape))
             self._session = session
             self._input_name = input_meta.name
+            self._runtime_threads = threads
+            self._runtime_mem_pattern = enable_mem_pattern
             self._last_used = time.monotonic()
             self._start_watchdog()
-            logger.info("loaded %s model (threads=%d)", self.model_name, self.settings.max_cpu_threads)
+            logger.info(
+                "loaded %s model (threads=%d, mem_pattern=%s)",
+                self.model_name,
+                threads,
+                enable_mem_pattern,
+            )
             return session, input_meta.name
 
     def _start_watchdog(self) -> None:
@@ -241,16 +307,18 @@ class MdxSeparator:
         while not self._stop_event.wait(interval):
             self.release_if_idle()
 
-    def release_if_idle(self) -> bool:
-        """超过 idle_unload_sec 未使用则释放 session 并 gc；返回是否释放。"""
+    def release_if_idle(self, *, force: bool = False) -> bool:
+        """空闲达到 idle_unload_sec（force=True 时立即）则释放 session 并 gc；返回是否释放。"""
         idle = self.settings.idle_unload_sec
         with self._lock:
             if self._session is None or self._active > 0:
                 return False
-            if idle > 0 and (time.monotonic() - self._last_used) < idle:
+            if not force and idle > 0 and (time.monotonic() - self._last_used) < idle:
                 return False
             self._session = None
             self._input_name = None
+            self._runtime_threads = None
+            self._runtime_mem_pattern = True
         _trim_process_memory()
         logger.info("released idle %s model session", self.model_name)
         return True
@@ -260,6 +328,8 @@ class MdxSeparator:
         with self._lock:
             self._session = None
             self._input_name = None
+            self._runtime_threads = None
+            self._runtime_mem_pattern = True
         watchdog = self._watchdog
         if watchdog is not None and watchdog.is_alive():
             watchdog.join(timeout=1.0)
@@ -401,15 +471,18 @@ class MdxSeparator:
         with self._lock:
             self._active += 1
             self._last_used = time.monotonic()
+            unload_immediately = self._unload_immediately
         try:
             target = self._run_inference(session, input_name, stereo, progress_cb)
         finally:
             with self._lock:
                 self._active -= 1
                 self._last_used = time.monotonic()
-            if self.settings.idle_unload_sec <= 0:
-                self.release_if_idle()
+            if unload_immediately or self.settings.idle_unload_sec <= 0:
+                released = self.release_if_idle(force=True)
             else:
+                released = False
+            if not released:
                 _trim_process_memory()
 
         if self.spec.stem_target == "vocals":
