@@ -394,7 +394,11 @@ class MdxSeparator:
             start = t * hop
             local[:, start:start + n_fft] += time_frames[:, t, :]
             norm[start:start + n_fft] += window_sq
-        local /= np.maximum(norm, 1e-8)
+        # 稳态区域按 norm 归一化；两端窗函数渐隐区按稳态值归一化，
+        # 避免除以接近 0 的 norm 放大 FFT 边界泄漏导致爆音。
+        steady = max(float(np.max(norm)), 1e-8)
+        denom = np.where(norm >= steady * 0.5, norm, steady)
+        local /= denom
         return local
 
     def _run_inference(
@@ -413,9 +417,15 @@ class MdxSeparator:
         total_frames = 1 + total_samples // hop
         window = _hann(n_fft)
 
-        overlap_frames = min(16, dim_t // 4) if dim_t > 1 else 0
+        overlap_frames = min(32, dim_t // 4) if dim_t > 1 else 0
         step = max(1, dim_t - overlap_frames)
-        ramp_len = max(1, (overlap_frames - 1) * hop + n_fft) if overlap_frames > 0 else 0
+        # 丢弃每块内部边界处的窗函数渐隐样本，只保留稳态区域做交叉淡化。
+        if overlap_frames > 0:
+            edge_trim = min(n_fft - hop, max(0, ((overlap_frames - 1) * hop + n_fft) // 4))
+            fade_len = max(1, (overlap_frames - 1) * hop + n_fft - 2 * edge_trim)
+        else:
+            edge_trim = 0
+            fade_len = 0
 
         acc = np.zeros((2, total_samples), dtype=np.float64)
         weights = np.zeros(total_samples, dtype=np.float64)
@@ -430,14 +440,24 @@ class MdxSeparator:
             orig_lo = f0 * hop - pad
             valid_lo = max(0, -orig_lo)
             valid_hi = min(local_len, total_samples - orig_lo)
+            if not first:
+                valid_lo = max(valid_lo, edge_trim)
+            if not last:
+                valid_hi = min(valid_hi, local_len - edge_trim)
             if valid_hi > valid_lo:
                 blend = np.ones(local_len, dtype=np.float64)
-                if not first and ramp_len > 0:
-                    r = min(ramp_len, local_len)
-                    blend[:r] = (np.arange(r, dtype=np.float64) + 1.0) / float(r)
-                if not last and ramp_len > 0:
-                    r = min(ramp_len, local_len)
-                    blend[local_len - r:] = 1.0 - (np.arange(r, dtype=np.float64) + 1.0) / float(r)
+                if not first and fade_len > 0:
+                    r = min(fade_len, max(0, local_len - edge_trim))
+                    if r > 0:
+                        blend[edge_trim:edge_trim + r] = (
+                            0.5 - 0.5 * np.cos(np.pi * (np.arange(r, dtype=np.float64) + 0.5) / r)
+                        )
+                if not last and fade_len > 0:
+                    r = min(fade_len, max(0, local_len - edge_trim))
+                    if r > 0:
+                        end = local_len - edge_trim
+                        ramp = 0.5 - 0.5 * np.cos(np.pi * (np.arange(r, dtype=np.float64) + 0.5) / r)
+                        blend[end - r:end] = 1.0 - ramp
                 segment_weight = blend[valid_lo:valid_hi]
                 acc[:, orig_lo + valid_lo:orig_lo + valid_hi] += local[:, valid_lo:valid_hi] * segment_weight
                 weights[orig_lo + valid_lo:orig_lo + valid_hi] += segment_weight

@@ -38,7 +38,7 @@ def _env_float(name: str, default: float, minimum: float) -> float:
 class Settings:
     api_token: str
     data_dir: Path = Path("/data")
-    ai_model: str = "mdx_kara2"
+    ai_model: str = "inst_hq3"
     max_concurrency: int = 1
     max_cpu_threads: int = 2
     max_cache_gb: float = 10.0
@@ -64,7 +64,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        ai_model = os.getenv("AI_MODEL", "mdx_kara2").strip().lower()
+        ai_model = os.getenv("AI_MODEL", "inst_hq3").strip().lower()
         data_dir = os.getenv("DATA_DIR", "/data").strip() or "/data"
         return cls(
             api_token=os.getenv("API_TOKEN", "").strip(),

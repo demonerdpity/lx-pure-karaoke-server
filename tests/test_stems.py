@@ -20,11 +20,12 @@ from app.main import create_app
 from app.separator import (
     MODEL_SPECS,
     MdxSeparator,
+    ModelSpec,
     choose_runtime_budget,
     read_system_resources,
     separate_mid_side,
 )
-from app.stems import StemManager
+from app.stems import StemManager, soft_limit_stereo
 
 TOKEN = "test-secret-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -461,6 +462,11 @@ def test_model_specs_and_idle_release(tmp_path):
     assert MODEL_SPECS["inst_hq3"].filename == "UVR-MDX-NET-Inst_HQ_3.onnx"
     assert MODEL_SPECS["inst_hq3"].stem_target == "instrumental"
     assert MODEL_SPECS["inst_hq3"].dim_f == 3072
+    assert MODEL_SPECS["inst_hq3"].n_fft == 6144
+    assert MODEL_SPECS["inst_hq3"].dim_t == 256
+    assert MODEL_SPECS["inst_hq3"].hop == 1024
+    assert MODEL_SPECS["inst_hq3"].compensate == 1.035
+    assert stems_module.AAC_BITRATE == "192k"
 
     settings = make_settings(tmp_path, ai_model="mdx_kara2", idle_unload_sec=0)
     separator = MdxSeparator(settings)
@@ -476,6 +482,71 @@ def test_model_specs_and_idle_release(tmp_path):
     separator._active = 0
     assert separator.release_if_idle() is True
     assert separator._session is None
+    separator.close()
+
+
+def test_default_ai_model_is_inst_hq3(tmp_path, monkeypatch):
+    monkeypatch.delenv("AI_MODEL", raising=False)
+    monkeypatch.setenv("API_TOKEN", "env-token")
+    assert Settings.from_env().ai_model == "inst_hq3"
+    assert Settings(api_token="env-token").ai_model == "inst_hq3"
+    separator = MdxSeparator(Settings(api_token="env-token", data_dir=tmp_path))
+    assert separator.model_name == "inst_hq3"
+
+    monkeypatch.setenv("AI_MODEL", "mdx_kara2")
+    assert Settings.from_env().ai_model == "mdx_kara2"
+
+
+def test_soft_limit_stereo_transparent_and_limits_peaks():
+    safe = np.array([[-0.88, 0.0, 0.5, 0.88], [-0.3, 0.1, -0.5, 0.88]], dtype=np.float32)
+    limited_safe = soft_limit_stereo(safe)
+    assert limited_safe.dtype == np.float32
+    assert limited_safe.tobytes() == safe.tobytes()
+
+    peaks = np.array([[1.5, -1.5, 10.0, -0.9]], dtype=np.float32)
+    limited = soft_limit_stereo(peaks)
+    assert np.all(np.abs(limited) <= 0.95)
+    assert np.all(np.sign(limited) == np.sign(peaks))
+    assert np.all(np.abs(limited) > 0.88)
+    # 峰值越大压缩后绝对值单调增大，且始终不超过 ceiling
+    assert 0.88 < float(np.abs(limited[0, 3])) < float(limited[0, 0]) <= float(limited[0, 2]) <= 0.95
+
+    weird = np.array([[np.nan, np.inf, -np.inf]], dtype=np.float32)
+    clean = soft_limit_stereo(weird)
+    assert np.all(np.isfinite(clean))
+    assert np.all(np.abs(clean) <= 0.95)
+    assert float(clean[0, 0]) == 0.0
+
+
+def test_run_inference_multichunk_sine_has_no_seam_spikes(tmp_path):
+    class IdentitySession:
+        def run(self, _outputs, feeds):
+            return [feeds["input"]]
+
+    settings = make_settings(tmp_path, ai_model="inst_hq3", idle_unload_sec=0)
+    separator = MdxSeparator(settings)
+    separator.spec = ModelSpec(
+        filename="identity.onnx",
+        n_fft=5120,
+        dim_f=256,
+        dim_t=48,
+        hop=1024,
+        compensate=1.0,
+        stem_target="instrumental",
+    )
+    t = np.arange(int(SR * 1.5)) / SR
+    sine = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    stereo = np.stack([sine, sine], axis=0)
+
+    output = separator._run_inference(IdentitySession(), "input", stereo, None)
+
+    assert output.shape == stereo.shape
+    assert np.all(np.isfinite(output))
+    assert float(np.max(np.abs(output))) <= 0.6
+    region = slice(int(SR * 0.2), int(SR * 1.2))
+    assert float(np.max(np.abs(output[:, region] - stereo[:, region]))) < 0.02
+    # 440Hz 0.5 幅度正弦相邻采样差约 0.031；接缝爆音会远超此上限
+    assert float(np.max(np.abs(np.diff(output[:, region], axis=1)))) < 0.1
     separator.close()
 
 

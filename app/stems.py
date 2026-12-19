@@ -33,7 +33,7 @@ STEM_ASSETS = ("accompaniment.m4a", "vocals.m4a", "pitch.json")
 STAGING_ASSETS = ("accompaniment", "vocals", "pitch")
 SAMPLE_RATE = 44100
 HOP_MS = 20
-AAC_BITRATE = "160k"
+AAC_BITRATE = "192k"
 M4A_MEDIA_TYPE = "audio/mp4"
 JSON_MEDIA_TYPE = "application/json"
 
@@ -85,6 +85,28 @@ def decode_audio(audio_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> np.ndarr
     return raw[:usable].reshape(-1, 2).T.astype(np.float32, copy=True)
 
 
+def soft_limit_stereo(
+    samples_f32: np.ndarray,
+    threshold: float = 0.88,
+    ceiling: float = 0.95,
+) -> np.ndarray:
+    """透明下限幅：低于 threshold 保持原样，超过部分用 tanh 软拐点压到 ceiling 以内。"""
+    samples = np.nan_to_num(
+        np.asarray(samples_f32, dtype=np.float32),
+        nan=0.0,
+        posinf=ceiling,
+        neginf=-ceiling,
+    )
+    magnitude = np.abs(samples)
+    over = magnitude > threshold
+    if np.any(over):
+        span = ceiling - threshold
+        compressed = threshold + span * np.tanh((magnitude[over] - threshold) / span)
+        samples = samples.copy()
+        samples[over] = np.sign(samples[over]) * compressed
+    return samples
+
+
 def encode_stem_aac(
     samples_f32: np.ndarray,
     out_path: Path,
@@ -96,7 +118,7 @@ def encode_stem_aac(
     accompaniment 与 vocals 使用完全相同的帧数、采样率与编码参数，
     保证两轨时长一致（0 采样漂移）。
     """
-    stereo = as_stereo_f32(samples_f32)
+    stereo = soft_limit_stereo(as_stereo_f32(samples_f32))
     raw = np.ascontiguousarray(stereo.T, dtype="<f4").tobytes()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     command = [
@@ -117,7 +139,7 @@ def transcode_to_m4a(
     bitrate: str = AAC_BITRATE,
     sample_rate: int = SAMPLE_RATE,
 ) -> None:
-    """FFmpeg 将任意音频转码为 160kbps 44.1kHz 立体声 AAC(M4A)。"""
+    """FFmpeg 将任意音频转码为 192kbps 44.1kHz 立体声 AAC(M4A)。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     command = [
         "ffmpeg", "-nostdin", "-y", "-v", "error",
