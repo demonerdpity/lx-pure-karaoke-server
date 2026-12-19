@@ -324,7 +324,9 @@ def test_missing_ai_model_falls_back_to_mid_side(tmp_path, monkeypatch):
 
 def test_model_specs_and_idle_release(tmp_path):
     assert MODEL_SPECS["mdx_kara2"].filename == "UVR_MDXNET_KARA_2.onnx"
-    assert MODEL_SPECS["mdx_kara2"].stem_target == "vocals"
+    assert MODEL_SPECS["mdx_kara2"].n_fft == 5120
+    assert MODEL_SPECS["mdx_kara2"].compensate == 1.065
+    assert MODEL_SPECS["mdx_kara2"].stem_target == "instrumental"
     assert MODEL_SPECS["mdx_kara2"].dim_f == 2048
     assert MODEL_SPECS["inst_hq3"].filename == "UVR-MDX-NET-Inst_HQ_3.onnx"
     assert MODEL_SPECS["inst_hq3"].stem_target == "instrumental"

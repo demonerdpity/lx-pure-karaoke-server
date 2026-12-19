@@ -50,12 +50,12 @@ class ModelSpec:
 MODEL_SPECS: dict[str, ModelSpec] = {
     "mdx_kara2": ModelSpec(
         filename="UVR_MDXNET_KARA_2.onnx",
-        n_fft=7680,
+        n_fft=5120,
         dim_f=2048,
         dim_t=256,
         hop=1024,
-        compensate=1.035,
-        stem_target="vocals",
+        compensate=1.065,
+        stem_target="instrumental",
     ),
     "inst_hq3": ModelSpec(
         filename="UVR-MDX-NET-Inst_HQ_3.onnx",
