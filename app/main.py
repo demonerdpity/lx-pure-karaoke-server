@@ -219,6 +219,7 @@ async def prepare_stem(
     stem_key: str = Form(...),
     song_key: str = Form(default=""),
     duration_sec: int = Form(default=0, ge=0),
+    force: bool = Form(default=False),
 ) -> JSONResponse:
     settings: Settings = request.app.state.settings
     manager = _stem_manager(request)
@@ -249,6 +250,7 @@ async def prepare_stem(
         duration_sec=duration_sec,
         audio_bytes=audio_bytes,
         filename=file.filename or "",
+        force=force,
     )
     return JSONResponse(status_code=code, content=payload)
 
@@ -340,6 +342,8 @@ def get_stem_asset(stem_key: str, asset: str, request: Request) -> FileResponse:
         raise _bad_stem_key(exc) from exc
     if path is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="stem asset not found")
+    if asset == "pitch.json":
+        manager.upgrade_pitch_if_needed(stem_key, path)
     media_type = JSON_MEDIA_TYPE if asset.endswith(".json") else M4A_MEDIA_TYPE
     return FileResponse(path, media_type=media_type)
 

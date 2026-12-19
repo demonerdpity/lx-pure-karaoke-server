@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import separator as separator_module
+from app import stems as stems_module
 from app.config import Settings
 from app.db import Database
 from app.main import create_app
@@ -77,12 +78,23 @@ def build_app(settings: Settings, *, separator=None, transcode_fn=None):
     return manager, app
 
 
-def upload_prepare(client: TestClient, stem_key: str, payload: bytes, song_key: str = "song-a"):
+def upload_prepare(
+    client: TestClient,
+    stem_key: str,
+    payload: bytes,
+    song_key: str = "song-a",
+    force: bool = False,
+):
     return client.post(
         "/api/v1/stems/prepare",
         headers=AUTH,
         files={"file": ("song.bin", payload, "application/octet-stream")},
-        data={"stem_key": stem_key, "song_key": song_key, "duration_sec": "1"},
+        data={
+            "stem_key": stem_key,
+            "song_key": song_key,
+            "duration_sec": "1",
+            "force": "true" if force else "false",
+        },
     )
 
 
@@ -221,6 +233,11 @@ def test_prepare_reuses_inflight_job_for_same_key(tmp_path):
         assert second.status_code == 202
         assert second.json()["job_id"] == job_id
 
+        # force=true 遇到同一 stem_key 的运行中任务仍复用，不重复计算
+        forced = upload_prepare(client, "dup_key_01", payload, force=True)
+        assert forced.status_code == 202
+        assert forced.json()["job_id"] == job_id
+
         gate.set()
         job = wait_job(client, job_id)
         assert job["status"] == "ready", job
@@ -266,6 +283,110 @@ def test_lru_prunes_oldest_stem_when_cache_over_limit(tmp_path):
 
         health = client.get("/api/v1/health", headers=AUTH).json()
         assert 0 < health["cache_used_bytes"] <= settings.max_cache_bytes
+
+
+def test_prepare_force_regenerates_cached_stem(tmp_path):
+    settings = make_settings(tmp_path)
+    _, app = build_app(settings)
+    stereo = make_stereo(0.5)
+    payload = stereo.astype("<f4").tobytes()
+
+    with TestClient(app) as client:
+        first = upload_prepare(client, "force_001", payload)
+        assert first.status_code == 202
+        job = wait_job(client, first.json()["job_id"])
+        assert job["status"] == "ready", job
+
+        # 默认 force=false 命中缓存直接 200
+        cached = upload_prepare(client, "force_001", payload)
+        assert cached.status_code == 200
+        assert cached.json()["status"] == "ready"
+
+        # 污染缓存产物后，force=true 应重新入队并覆盖缓存
+        stem_dir = settings.data_dir / "stems" / "force_001"
+        (stem_dir / "accompaniment.m4a").write_bytes(b"stale")
+        legacy_pitch = {"version": 1, "sample_rate": 44100, "hop_ms": 20, "bars": []}
+        (stem_dir / "pitch.json").write_text(json.dumps(legacy_pitch), encoding="utf-8")
+
+        forced = upload_prepare(client, "force_001", payload, force=True)
+        assert forced.status_code == 202
+        body = forced.json()
+        assert body["status"] == "queued"
+        assert body["stem_key"] == "force_001"
+        assert body["job_id"] != first.json()["job_id"]
+
+        updated = wait_job(client, body["job_id"])
+        assert updated["status"] == "ready", updated
+
+        accompaniment = client.get(updated["urls"]["accompaniment.m4a"], headers=AUTH)
+        assert accompaniment.content != b"stale"
+        samples = np.frombuffer(accompaniment.content, dtype="<f4").reshape(2, -1)
+        assert samples.shape == stereo.shape
+        pitch = client.get(updated["urls"]["pitch.json"], headers=AUTH).json()
+        assert pitch["version"] == 2
+        assert len(pitch["bars"]) >= 1
+
+
+def test_get_legacy_pitch_json_upgrades_with_decoded_audio(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    _, app = build_app(settings)
+    stem_dir = settings.data_dir / "stems" / "legacy_ok"
+    stem_dir.mkdir(parents=True)
+    legacy = {
+        "version": 1,
+        "sample_rate": 44100,
+        "hop_ms": 20,
+        "bars": [{"start_ms": 0, "end_ms": 300, "midi": 69.0}],
+    }
+    (stem_dir / "accompaniment.m4a").write_bytes(b"acc")
+    (stem_dir / "vocals.m4a").write_bytes(b"voc")
+    (stem_dir / "pitch.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    t = np.arange(int(SR * 1.0)) / SR
+    tone = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    monkeypatch.setattr(
+        stems_module,
+        "decode_mono_audio",
+        lambda path, sample_rate=SR: tone,
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/stems/legacy_ok/pitch.json", headers=AUTH)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["version"] == 2
+        assert body["sample_rate"] == 44100
+        assert body["hop_ms"] == 20
+        assert len(body["bars"]) >= 1
+        assert abs(body["bars"][0]["midi"] - 69.0) <= 0.25
+
+        stored = json.loads((stem_dir / "pitch.json").read_text(encoding="utf-8"))
+        assert stored["version"] == 2
+        assert list(stem_dir.glob("*.tmp")) == []
+
+
+def test_get_legacy_pitch_json_falls_back_on_dummy_vocals(tmp_path):
+    settings = make_settings(tmp_path)
+    _, app = build_app(settings)
+    stem_dir = settings.data_dir / "stems" / "legacy_bad"
+    stem_dir.mkdir(parents=True)
+    legacy = {
+        "version": 1,
+        "sample_rate": 44100,
+        "hop_ms": 20,
+        "bars": [{"start_ms": 0, "end_ms": 300, "midi": 60.0}],
+    }
+    (stem_dir / "accompaniment.m4a").write_bytes(b"acc")
+    (stem_dir / "vocals.m4a").write_bytes(b"dummy-not-m4a")
+    (stem_dir / "pitch.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/stems/legacy_bad/pitch.json", headers=AUTH)
+        assert response.status_code == 200
+        assert response.json() == legacy
+        stored = json.loads((stem_dir / "pitch.json").read_text(encoding="utf-8"))
+        assert stored == legacy
+        assert list(stem_dir.glob("*.tmp")) == []
 
 
 def test_prepare_rejects_upload_over_max_upload_mb_with_413(tmp_path):

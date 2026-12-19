@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ import numpy as np
 
 from app.config import Settings
 from app.db import Database, now_ms
-from app.pitch import dumps_pitch, extract_pitch_bars
+from app.pitch import PITCH_VERSION, dumps_pitch, extract_pitch_bars
 from app.separator import (
     MdxSeparator,
     ModelUnavailableError,
@@ -49,6 +50,20 @@ def validate_stem_key(stem_key: str) -> str:
     if not isinstance(stem_key, str) or not STEM_KEY_PATTERN.fullmatch(stem_key):
         raise ValueError("stem_key must match [A-Za-z0-9_-]{4,96}")
     return stem_key
+
+
+def decode_mono_audio(path: Path, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """FFmpeg 解码音频文件 -> 指定采样率单声道 float32 一维数组。"""
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
+        "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "1", "-ar", str(sample_rate),
+        "pipe:1",
+    ]
+    proc = subprocess.run(command, capture_output=True)
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"ffmpeg decode failed: {stderr or proc.returncode}")
+    return np.frombuffer(proc.stdout, dtype="<f4").copy()
 
 
 def decode_audio(audio_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -243,6 +258,37 @@ class StemManager:
         self._touch_or_register(stem_key)
         return path
 
+    def upgrade_pitch_if_needed(self, stem_key: str, pitch_path: Path) -> None:
+        """下载旧版 pitch.json 时用同目录 vocals.m4a 透明升级到最新版本。"""
+        try:
+            document = json.loads(pitch_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(document, dict):
+            return
+        version = document.get("version", 0)
+        if isinstance(version, bool) or not isinstance(version, (int, float)):
+            return
+        if version >= PITCH_VERSION:
+            return
+        vocals_path = pitch_path.with_name("vocals.m4a")
+        if not vocals_path.is_file():
+            return
+        tmp_path = pitch_path.with_name(f"{pitch_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            mono = decode_mono_audio(vocals_path, sample_rate=SAMPLE_RATE)
+            bars = extract_pitch_bars(mono, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS)
+            pitch_json = dumps_pitch(bars, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS)
+            tmp_path.write_text(pitch_json, encoding="utf-8")
+            os.replace(tmp_path, pitch_path)
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            logger.warning(
+                "pitch.json auto-upgrade failed for %s, serving legacy file: %s",
+                stem_key,
+                exc,
+            )
+
     # ------------------------------------------------------------------ 客户端成品分片上传
     def staging_asset_path(self, stem_key: str, asset: str) -> Path:
         """返回分片上传落盘路径；非法 key/asset 抛 ValueError。"""
@@ -318,22 +364,24 @@ class StemManager:
         duration_sec: int,
         audio_bytes: bytes,
         filename: str,
+        force: bool = False,
     ) -> tuple[int, dict]:
         validate_stem_key(stem_key)
-        cached = self.check_cache(stem_key)
-        if cached["ready"]:
-            return 200, {
-                "status": "ready",
-                "progress": 100,
-                "stem_key": stem_key,
-                "urls": cached["urls"],
-            }
+        if not force:
+            cached = self.check_cache(stem_key)
+            if cached["ready"]:
+                return 200, {
+                    "status": "ready",
+                    "progress": 100,
+                    "stem_key": stem_key,
+                    "urls": cached["urls"],
+                }
 
         upload_path = self.tmp_dir / f"{stem_key}-{uuid.uuid4().hex}.upload"
         upload_path.write_bytes(audio_bytes)
         with self._lock:
             # 写临时文件期间可能已有其他请求完成缓存或启动了同一 stem_key 的任务
-            if self._cache_complete(stem_key):
+            if not force and self._cache_complete(stem_key):
                 upload_path.unlink(missing_ok=True)
                 self._touch_or_register(stem_key)
                 return 200, {
