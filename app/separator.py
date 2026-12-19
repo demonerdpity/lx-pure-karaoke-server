@@ -207,8 +207,9 @@ class MdxSeparator:
             options.intra_op_num_threads = self.settings.max_cpu_threads
             options.inter_op_num_threads = 1
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             options.enable_cpu_mem_arena = False
-            options.enable_mem_pattern = False
+            options.enable_mem_pattern = True
             session = ort.InferenceSession(
                 str(path),
                 sess_options=options,
@@ -342,7 +343,7 @@ class MdxSeparator:
         total_frames = 1 + total_samples // hop
         window = _hann(n_fft)
 
-        overlap_frames = dim_t // 2 if dim_t > 1 else 0
+        overlap_frames = min(16, dim_t // 4) if dim_t > 1 else 0
         step = max(1, dim_t - overlap_frames)
         ramp_len = max(1, (overlap_frames - 1) * hop + n_fft) if overlap_frames > 0 else 0
 
