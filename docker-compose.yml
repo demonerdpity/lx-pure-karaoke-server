@@ -1,0 +1,19 @@
+services:
+  karaoke-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lx-pure-karaoke-server:latest
+    container_name: lx-pure-karaoke-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - karaoke-data:/data
+
+volumes:
+  karaoke-data:
