@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ctypes
 import gc
 import logging
 import os
 import shutil
+import sys
 import threading
 import time
 import urllib.request
@@ -19,6 +21,16 @@ from app.config import Settings
 logger = logging.getLogger(__name__)
 
 ProgressCb = Callable[[float], None]
+
+
+def _trim_process_memory() -> None:
+    """触发 Python GC 并在 Linux 下归还 glibc 空闲堆给内核，防止小内存 VPS 长期上涨。"""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -194,6 +206,9 @@ class MdxSeparator:
             options = ort.SessionOptions()
             options.intra_op_num_threads = self.settings.max_cpu_threads
             options.inter_op_num_threads = 1
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            options.enable_cpu_mem_arena = False
+            options.enable_mem_pattern = False
             session = ort.InferenceSession(
                 str(path),
                 sess_options=options,
@@ -235,7 +250,7 @@ class MdxSeparator:
                 return False
             self._session = None
             self._input_name = None
-        gc.collect()
+        _trim_process_memory()
         logger.info("released idle %s model session", self.model_name)
         return True
 
@@ -248,7 +263,7 @@ class MdxSeparator:
         if watchdog is not None and watchdog.is_alive():
             watchdog.join(timeout=1.0)
         self._watchdog = None
-        gc.collect()
+        _trim_process_memory()
 
     # ------------------------------------------------------------------ 推理
     def _infer_chunk(
@@ -393,6 +408,8 @@ class MdxSeparator:
                 self._last_used = time.monotonic()
             if self.settings.idle_unload_sec <= 0:
                 self.release_if_idle()
+            else:
+                _trim_process_memory()
 
         if self.spec.stem_target == "vocals":
             vocals = target
