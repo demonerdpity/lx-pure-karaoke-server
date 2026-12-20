@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-PITCH_VERSION = 4
+PITCH_VERSION = 5
 MIN_FREQ_HZ = 80.0
 MAX_FREQ_HZ = 1000.0
 YIN_THRESHOLD = 0.12
@@ -21,7 +21,7 @@ NOTE_SWITCH_FRAMES = 3
 MAX_BRIDGE_GAP_MS = 100
 MIN_BAR_MS = 120
 
-CREPE_MODEL_PATH = Path(__file__).resolve().parent / "models" / "crepe_tiny.onnx"
+CREPE_MODEL_PATH = Path(__file__).resolve().parent / "models" / "crepe_small.onnx"
 CREPE_SAMPLE_RATE = 16000
 CREPE_FRAME_SIZE = 1024
 CREPE_BINS = 360
@@ -143,7 +143,7 @@ def _extract_frames_crepe(
     hop_ms: int,
     model_path: Path | None = None,
 ) -> tuple[list[float | None], list[float]] | None:
-    """CREPE tiny 逐帧基频估计；会话不可用时返回 None 交由 YIN 兜底。"""
+    """CREPE Small 逐帧基频估计；会话不可用时返回 None 交由 YIN 兜底。"""
     session = _get_crepe_session(model_path)
     if session is None:
         return None
@@ -412,7 +412,7 @@ def extract_pitch_bars(
     model_path: Path | None = None,
     accompaniment: np.ndarray | None = None,
 ) -> list[dict]:
-    """CREPE tiny（不可用时回退 YIN）基频提取 + MIR 音符切分，输出平滑半音音条。
+    """CREPE Small（不可用时回退 YIN）基频提取 + MIR 音符切分，输出平滑半音音条。
 
     返回 `[{ "start_ms": int, "end_ms": int, "midi": float }, ...]`。
     """

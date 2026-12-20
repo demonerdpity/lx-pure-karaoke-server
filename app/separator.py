@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import gc
 import logging
 import os
@@ -98,6 +99,15 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         dim_t=256,
         hop=1024,
         compensate=1.065,
+        stem_target="instrumental",
+    ),
+    "inst_main": ModelSpec(
+        filename="UVR-MDX-NET-Inst_Main.onnx",
+        n_fft=5120,
+        dim_f=2048,
+        dim_t=256,
+        hop=1024,
+        compensate=1.025,
         stem_target="instrumental",
     ),
     "inst_hq3": ModelSpec(
@@ -209,10 +219,23 @@ class MdxSeparator:
         self._watchdog: threading.Thread | None = None
 
     # ------------------------------------------------------------------ 模型加载/卸载
+    def _verify_model(self, path: Path) -> None:
+        if self.model_name != "inst_main":
+            return
+        digest = hashlib.sha256()
+        with path.open("rb") as src:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != "8ab401dfe4a548b87deb64f975294bd56ff946aa32903f53b4b24bb13b2cce1e":
+            raise ModelUnavailableError("Inst_Main SHA-256 mismatch")
+
     def _ensure_model_file(self) -> Path:
         if self.model_path.is_file():
+            self._verify_model(self.model_path)
             return self.model_path
         url = os.getenv("MODEL_URL", "").strip()
+        if not url and self.model_name == "inst_main":
+            url = "https://huggingface.co/seanghay/uvr_models/resolve/main/UVR-MDX-NET-Inst_Main.onnx"
         if not url:
             raise ModelUnavailableError(
                 f"model file missing: {self.model_path}; place {self.spec.filename} there "
@@ -231,6 +254,7 @@ class MdxSeparator:
             try:
                 with urllib.request.urlopen(url, timeout=60) as response, open(tmp_path, "wb") as handle:
                     shutil.copyfileobj(response, handle)
+                self._verify_model(tmp_path)
                 os.replace(tmp_path, self.model_path)
             except Exception as exc:
                 tmp_path.unlink(missing_ok=True)

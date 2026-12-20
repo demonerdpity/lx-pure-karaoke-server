@@ -181,7 +181,7 @@ def test_stem_pipeline_assets_cache_and_auth(tmp_path):
         assert float(np.max(np.abs(vocals))) < 0.45
 
         pitch = raw_pitch.json()
-        assert pitch["version"] == 4
+        assert pitch["version"] == 5
         assert pitch["sample_rate"] == 44100
         assert pitch["hop_ms"] == 20
         assert len(pitch["bars"]) >= 1
@@ -337,7 +337,7 @@ def test_prepare_force_regenerates_cached_stem(tmp_path):
         samples = np.frombuffer(accompaniment.content, dtype="<f4").reshape(2, -1)
         assert samples.shape == stereo.shape
         pitch = client.get(updated["urls"]["pitch.json"], headers=AUTH).json()
-        assert pitch["version"] == 4
+        assert pitch["version"] == 5
         assert len(pitch["bars"]) >= 1
 
 
@@ -368,14 +368,14 @@ def test_get_legacy_pitch_json_upgrades_with_decoded_audio(tmp_path, monkeypatch
         response = client.get("/api/v1/stems/legacy_ok/pitch.json", headers=AUTH)
         assert response.status_code == 200
         body = response.json()
-        assert body["version"] == 4
+        assert body["version"] == 5
         assert body["sample_rate"] == 44100
         assert body["hop_ms"] == 20
         assert len(body["bars"]) >= 1
         assert abs(body["bars"][0]["midi"] - 69.0) <= 0.25
 
         stored = json.loads((stem_dir / "pitch.json").read_text(encoding="utf-8"))
-        assert stored["version"] == 4
+        assert stored["version"] == 5
         assert list(stem_dir.glob("*.tmp")) == []
 
 
@@ -498,13 +498,13 @@ def test_model_specs_and_idle_release(tmp_path):
     separator.close()
 
 
-def test_default_ai_model_is_inst_hq3(tmp_path, monkeypatch):
+def test_default_ai_model_is_inst_main(tmp_path, monkeypatch):
     monkeypatch.delenv("AI_MODEL", raising=False)
     monkeypatch.setenv("API_TOKEN", "env-token")
-    assert Settings.from_env().ai_model == "inst_hq3"
-    assert Settings(api_token="env-token").ai_model == "inst_hq3"
+    assert Settings.from_env().ai_model == "inst_main"
+    assert Settings(api_token="env-token").ai_model == "inst_main"
     separator = MdxSeparator(Settings(api_token="env-token", data_dir=tmp_path))
-    assert separator.model_name == "inst_hq3"
+    assert separator.model_name == "inst_main"
 
     monkeypatch.setenv("AI_MODEL", "mdx_kara2")
     assert Settings.from_env().ai_model == "mdx_kara2"
@@ -704,6 +704,7 @@ def test_run_inference_identity_bandlimited_real_specs_whole_signal(tmp_path):
     overlap = min(32, dim_t // 4)
     step = dim_t - overlap
     specs = [
+        ("inst_main", 5120, 2048, 2e-4),
         ("inst_hq3", 6144, 3072, 2e-4),
         ("mdx_kara2", 5120, 2048, 2e-4),
         ("mdx_synthetic_4096", 4096, 2048, 2e-4),

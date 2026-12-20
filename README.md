@@ -28,7 +28,7 @@ requirements.txt
 | --- | --- | --- |
 | `API_TOKEN` | 无（必填） | 客户端 `Authorization: Bearer <token>` 令牌 |
 | `DATA_DIR` | `/data` | SQLite 数据目录，库文件为 `karaoke.db` |
-| `AI_MODEL` | `mdx_kara2` | 可选 `mdx_kara2` / `inst_hq3` / `off` |
+| `AI_MODEL` | `inst_main` | 可选 `inst_main` / `mdx_kara2` / `inst_hq3` / `off` |
 | `MAX_CONCURRENCY` | `1` | AI 任务最大并发 |
 | `MAX_CPU_THREADS` | `2` | AI 推理最大 CPU 线程 |
 | `MAX_CACHE_GB` | `10` | stem 缓存上限（GB） |
@@ -41,11 +41,12 @@ requirements.txt
 ONNX 模型文件放在 `<DATA_DIR>/models/` 下（Docker 默认即 `/data/models/`）：
 
 - `mdx_kara2`：`/data/models/UVR_MDXNET_KARA_2.onnx`（输出人声，`accompaniment = mix - vocals`）
+- `inst_main`：默认按需下载 UVR-MDX-NET-Inst_Main.onnx（约 53 MB，输出伴奏），校验 SHA-256 8ab401dfe4a548b87deb64f975294bd56ff946aa32903f53b4b24bb13b2cce1e。内置 CREPE Small，音高缓存 v5；旧伴奏仍可播放，强制重新生成时使用新模型。
 - `inst_hq3`：`/data/models/UVR-MDX-NET-Inst_HQ_3.onnx`（输出伴奏，`vocals = mix - instrumentation`）
 
 也可以设置环境变量 `MODEL_URL`（直接指向 `.onnx` 文件 URL），模型文件不存在时会在首次分离任务中自动下载到上述路径。
 
-- 模型文件缺失且未设置 `MODEL_URL`、本机未安装 `onnxruntime`，或 `AI_MODEL=off` 时，自动降级为纯 numpy/scipy 的 Mid-Side 轻量分离（150Hz 以下低频保留在伴奏轨，`vocals + accompaniment == mix`）。
+- 非默认模型文件缺失且未设置 `MODEL_URL`、本机未安装 `onnxruntime`，或 `AI_MODEL=off` 时，自动降级为纯 numpy/scipy 的 Mid-Side 轻量分离（150Hz 以下低频保留在伴奏轨，`vocals + accompaniment == mix`）。
 - 推理按 `MAX_CPU_THREADS` 限制线程、`MAX_CONCURRENCY` 限制任务并发；模型会话空闲超过 `IDLE_UNLOAD_SEC` 秒后自动卸载释放内存，下次任务再懒加载。
 
 ## Docker 启动

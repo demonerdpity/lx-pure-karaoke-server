@@ -71,7 +71,7 @@ def test_pitch_json_document_is_compact_and_versioned():
     text = dumps_pitch(bars, sample_rate=SR, hop_ms=20)
     assert ", " not in text and ": " not in text
     assert json.loads(text) == build_pitch_document(bars, sample_rate=SR, hop_ms=20)
-    assert json.loads(text)["version"] == PITCH_VERSION == 4
+    assert json.loads(text)["version"] == PITCH_VERSION == 5
     assert json.loads(text)["sample_rate"] == SR
     assert json.loads(text)["hop_ms"] == 20
 
@@ -136,12 +136,12 @@ def _crepe_available() -> bool:
 
 
 requires_crepe = pytest.mark.skipif(
-    not _crepe_available(), reason="onnxruntime or crepe_tiny.onnx unavailable"
+    not _crepe_available(), reason="onnxruntime or crepe_small.onnx unavailable"
 )
 
 
-def test_pitch_version_is_4():
-    assert PITCH_VERSION == 4
+def test_pitch_version_is_5():
+    assert PITCH_VERSION == 5
 
 
 def test_rejects_shared_instrument_but_keeps_quiet_independent_melody():
@@ -199,7 +199,7 @@ def test_yin_fallback_when_crepe_model_missing(tmp_path):
     assert abs(dominant["midi"] - 69.0) <= 0.25
 
 
-def test_legacy_pitch_json_v2_upgrades_to_v4(tmp_path, monkeypatch):
+def test_legacy_pitch_json_v2_upgrades_to_v5(tmp_path, monkeypatch):
     from app import stems as stems_module
     from app.config import Settings
     from app.db import Database
@@ -227,7 +227,7 @@ def test_legacy_pitch_json_v2_upgrades_to_v4(tmp_path, monkeypatch):
         manager.upgrade_pitch_if_needed("legacy_v2", pitch_path)
 
         upgraded = json.loads(pitch_path.read_text(encoding="utf-8"))
-        assert upgraded["version"] == 4
+        assert upgraded["version"] == 5
         assert len(upgraded["bars"]) >= 1
         assert abs(upgraded["bars"][0]["midi"] - 69.0) <= 0.5
     finally:

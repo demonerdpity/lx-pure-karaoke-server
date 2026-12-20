@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-AI_MODELS = ("mdx_kara2", "inst_hq3", "off")
+AI_MODELS = ("mdx_kara2", "inst_main", "inst_hq3", "off")
 
 
 def _env_int(name: str, default: int, minimum: int) -> int:
@@ -38,7 +38,7 @@ def _env_float(name: str, default: float, minimum: float) -> float:
 class Settings:
     api_token: str
     data_dir: Path = Path("/data")
-    ai_model: str = "inst_hq3"
+    ai_model: str = "inst_main"
     max_concurrency: int = 1
     max_cpu_threads: int = 2
     max_cache_gb: float = 10.0
@@ -64,7 +64,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        ai_model = os.getenv("AI_MODEL", "inst_hq3").strip().lower()
+        ai_model = os.getenv("AI_MODEL", "inst_main").strip().lower()
         data_dir = os.getenv("DATA_DIR", "/data").strip() or "/data"
         return cls(
             api_token=os.getenv("API_TOKEN", "").strip(),
