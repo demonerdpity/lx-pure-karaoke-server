@@ -113,6 +113,19 @@ def wait_job(client: TestClient, job_id: str, timeout: float = 10.0) -> dict:
     raise AssertionError(f"job {job_id} did not finish: {last}")
 
 
+def test_silent_vocal_stem_never_scores_the_full_mix(tmp_path):
+    def instrumental(stereo, progress):
+        return np.zeros_like(stereo), stereo
+
+    _, app = build_app(make_settings(tmp_path), separator=instrumental)
+    with TestClient(app) as client:
+        job = upload_prepare(client, "instrumental", make_stereo().tobytes()).json()
+        ready = wait_job(client, job["job_id"])
+        assert ready["status"] == "ready"
+        pitch = client.get(ready["urls"]["pitch.json"], headers=AUTH).json()
+        assert pitch["bars"] == []
+
+
 def test_stem_pipeline_assets_cache_and_auth(tmp_path):
     settings = make_settings(tmp_path)
     manager, app = build_app(settings)
@@ -168,7 +181,7 @@ def test_stem_pipeline_assets_cache_and_auth(tmp_path):
         assert float(np.max(np.abs(vocals))) < 0.45
 
         pitch = raw_pitch.json()
-        assert pitch["version"] == 3
+        assert pitch["version"] == 4
         assert pitch["sample_rate"] == 44100
         assert pitch["hop_ms"] == 20
         assert len(pitch["bars"]) >= 1
@@ -324,7 +337,7 @@ def test_prepare_force_regenerates_cached_stem(tmp_path):
         samples = np.frombuffer(accompaniment.content, dtype="<f4").reshape(2, -1)
         assert samples.shape == stereo.shape
         pitch = client.get(updated["urls"]["pitch.json"], headers=AUTH).json()
-        assert pitch["version"] == 3
+        assert pitch["version"] == 4
         assert len(pitch["bars"]) >= 1
 
 
@@ -355,14 +368,14 @@ def test_get_legacy_pitch_json_upgrades_with_decoded_audio(tmp_path, monkeypatch
         response = client.get("/api/v1/stems/legacy_ok/pitch.json", headers=AUTH)
         assert response.status_code == 200
         body = response.json()
-        assert body["version"] == 3
+        assert body["version"] == 4
         assert body["sample_rate"] == 44100
         assert body["hop_ms"] == 20
         assert len(body["bars"]) >= 1
         assert abs(body["bars"][0]["midi"] - 69.0) <= 0.25
 
         stored = json.loads((stem_dir / "pitch.json").read_text(encoding="utf-8"))
-        assert stored["version"] == 3
+        assert stored["version"] == 4
         assert list(stem_dir.glob("*.tmp")) == []
 
 

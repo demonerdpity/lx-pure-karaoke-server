@@ -299,7 +299,9 @@ class StemManager:
         tmp_path = pitch_path.with_name(f"{pitch_path.name}.{uuid.uuid4().hex}.tmp")
         try:
             mono = decode_mono_audio(vocals_path, sample_rate=SAMPLE_RATE)
-            bars = extract_pitch_bars(mono, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS)
+            acc_path = pitch_path.with_name("accompaniment.m4a")
+            backing = decode_mono_audio(acc_path, sample_rate=SAMPLE_RATE) if acc_path.is_file() else None
+            bars = extract_pitch_bars(mono, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS, accompaniment=backing)
             pitch_json = dumps_pitch(bars, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS)
             tmp_path.write_text(pitch_json, encoding="utf-8")
             os.replace(tmp_path, pitch_path)
@@ -533,9 +535,10 @@ class StemManager:
 
             self._update_job(job_id, stage="pitch", progress=90)
             pitch_source = vocals.mean(axis=0)
-            if pitch_source.size == 0 or float(np.max(np.abs(pitch_source))) < 1e-4:
-                pitch_source = stereo.mean(axis=0)
-            bars = extract_pitch_bars(pitch_source, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS)
+            bars = extract_pitch_bars(
+                pitch_source, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS,
+                accompaniment=accompaniment.mean(axis=0),
+            )
             pitch_json = dumps_pitch(bars, sample_rate=SAMPLE_RATE, hop_ms=HOP_MS)
 
             self._update_job(job_id, stage="encoding", progress=95)

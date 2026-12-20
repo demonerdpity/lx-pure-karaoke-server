@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-PITCH_VERSION = 3
+PITCH_VERSION = 4
 MIN_FREQ_HZ = 80.0
 MAX_FREQ_HZ = 1000.0
 YIN_THRESHOLD = 0.12
@@ -376,11 +376,41 @@ def _bridge_gaps(bars: list[dict]) -> list[dict]:
     return bridged
 
 
+def _reject_bleed(midis, signal, backing, sample_rate, hop_samples, center_offset):
+    """Compare the same candidate's first three harmonics, not overall mix volume."""
+    if backing is None:
+        return
+    backing = np.asarray(backing).reshape(-1)
+    radius = round(sample_rate * 0.032)
+    offsets = np.arange(-radius, radius)
+    window = np.hanning(len(offsets))
+    limit = min(signal.size, backing.size)
+    indices = [i for i, note in enumerate(midis) if note is not None
+               and radius <= i * hop_samples + center_offset <= limit - radius]
+    for start in range(0, len(indices), 64):
+        batch = np.asarray(indices[start:start + 64])
+        samples = batch[:, None] * hop_samples + center_offset + offsets
+        v = signal[samples] * window
+        a = backing[samples] * window
+        hz = 440 * np.exp2((np.array([midis[i] for i in batch]) - 69) / 12)
+        phase = hz[:, None] * (2 * np.pi / sample_rate) * offsets
+        vp = np.zeros(len(batch))
+        ap = np.zeros(len(batch))
+        for harmonic in (1, 2, 3):
+            for basis in (np.cos(harmonic * phase), np.sin(harmonic * phase)):
+                vp += np.sum(v * basis, axis=1) ** 2
+                ap += np.sum(a * basis, axis=1) ** 2
+        # Require a clear (> 10 dB) backing advantage; keep ambiguous unisons.
+        for i in batch[ap > 10 * vp]:
+            midis[i] = None
+
+
 def extract_pitch_bars(
     mono_f32: np.ndarray,
     sample_rate: int = 44100,
     hop_ms: int = 20,
     model_path: Path | None = None,
+    accompaniment: np.ndarray | None = None,
 ) -> list[dict]:
     """CREPE tiny（不可用时回退 YIN）基频提取 + MIR 音符切分，输出平滑半音音条。
 
@@ -401,6 +431,7 @@ def extract_pitch_bars(
     if crepe_result is not None:
         # CREPE 已完成显著性 + 自适应 RMS 双重门限，跳过 _gate_by_energy
         frame_midis, _ = crepe_result
+        _reject_bleed(frame_midis, signal, accompaniment, sample_rate, hop_samples, 0)
         octave_fixed = _fix_octaves(frame_midis)
         smoothed = _median_filter(octave_fixed, CREPE_MEDIAN_WINDOW)
     else:
@@ -421,6 +452,7 @@ def extract_pitch_bars(
             frame_rms.append(rms)
 
         gated = _gate_by_energy(frame_midis, frame_rms)
+        _reject_bleed(gated, signal, accompaniment, sample_rate, hop_samples, frame_len // 2)
         octave_fixed = _fix_octaves(gated)
         smoothed = _median_filter(octave_fixed, MEDIAN_WINDOW)
     segments = _segment_notes(smoothed)

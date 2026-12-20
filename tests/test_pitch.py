@@ -71,7 +71,7 @@ def test_pitch_json_document_is_compact_and_versioned():
     text = dumps_pitch(bars, sample_rate=SR, hop_ms=20)
     assert ", " not in text and ": " not in text
     assert json.loads(text) == build_pitch_document(bars, sample_rate=SR, hop_ms=20)
-    assert json.loads(text)["version"] == PITCH_VERSION == 3
+    assert json.loads(text)["version"] == PITCH_VERSION == 4
     assert json.loads(text)["sample_rate"] == SR
     assert json.loads(text)["hop_ms"] == 20
 
@@ -140,8 +140,19 @@ requires_crepe = pytest.mark.skipif(
 )
 
 
-def test_pitch_version_is_3():
-    assert PITCH_VERSION == 3
+def test_pitch_version_is_4():
+    assert PITCH_VERSION == 4
+
+
+def test_rejects_shared_instrument_but_keeps_quiet_independent_melody():
+    backing = make_tone(440.0, 1.0)
+    leak = backing * 0.18
+    melody = make_tone(330.0, 1.0) * 0.18
+    bars = extract_pitch_bars(np.concatenate([leak, melody]), sample_rate=SR,
+                              accompaniment=np.tile(backing, 2))
+    assert bars and all(bar["start_ms"] >= 900 for bar in bars)
+    assert any(abs(bar["midi"] - 64) < 0.5 for bar in bars)
+    assert extract_pitch_bars(backing, sample_rate=SR, accompaniment=backing)
 
 
 def make_harmonic_tone(fundamental_hz: float, seconds: float = 1.5) -> np.ndarray:
@@ -188,7 +199,7 @@ def test_yin_fallback_when_crepe_model_missing(tmp_path):
     assert abs(dominant["midi"] - 69.0) <= 0.25
 
 
-def test_legacy_pitch_json_v2_upgrades_to_v3(tmp_path, monkeypatch):
+def test_legacy_pitch_json_v2_upgrades_to_v4(tmp_path, monkeypatch):
     from app import stems as stems_module
     from app.config import Settings
     from app.db import Database
@@ -216,7 +227,7 @@ def test_legacy_pitch_json_v2_upgrades_to_v3(tmp_path, monkeypatch):
         manager.upgrade_pitch_if_needed("legacy_v2", pitch_path)
 
         upgraded = json.loads(pitch_path.read_text(encoding="utf-8"))
-        assert upgraded["version"] == 3
+        assert upgraded["version"] == 4
         assert len(upgraded["bars"]) >= 1
         assert abs(upgraded["bars"][0]["midi"] - 69.0) <= 0.5
     finally:
